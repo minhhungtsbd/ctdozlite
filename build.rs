@@ -1,9 +1,9 @@
-//! Embed `src/assets/app_icon.ico` into the Windows PE executable (`RT_ICON` + `RT_GROUP_ICON`)
+//! Embed `src/assets/zalo_pc_icon.ico` into the Windows PE executable (`RT_ICON` + `RT_GROUP_ICON`)
 //! by emitting a standard COFF/Win32 `.res` file in `OUT_DIR` without requiring external `rc.exe`.
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/assets/app_icon.ico");
-    println!("cargo:rerun-if-changed=src/assets/app_icon.png");
+    println!("cargo:rerun-if-changed=src/assets/zalo_pc_icon.ico");
+    println!("cargo:rerun-if-changed=src/assets/zalo_pc_icon.png");
 
     #[cfg(target_os = "windows")]
     {
@@ -17,7 +17,7 @@ fn main() {
 fn embed_windows_icon() -> Result<(), Box<dyn std::error::Error>> {
     use std::path::PathBuf;
 
-    let ico = std::fs::read("src/assets/app_icon.ico")?;
+    let ico = std::fs::read("src/assets/zalo_pc_icon.ico")?;
     if ico.len() < 6 || u16::from_le_bytes([ico[0], ico[1]]) != 0 || u16::from_le_bytes([ico[2], ico[3]]) != 1 {
         return Err("Invalid ICO header".into());
     }

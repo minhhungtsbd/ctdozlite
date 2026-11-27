@@ -24,7 +24,7 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\..\dist
 OutputBaseFilename=ctdozlite-setup-windows-x86_64
-SetupIconFile=..\..\src\assets\app_icon.ico
+SetupIconFile=..\..\src\assets\zalo_pc_icon.ico
 ; Use standard ZIP/DEFLATE non-solid packaging instead of solid LZMA2 streams and
 ; embed complete PE VersionInfo metadata so unsigned Inno Setup installers do not
 ; trigger Microsoft Defender ML Trojan false positives (#58).

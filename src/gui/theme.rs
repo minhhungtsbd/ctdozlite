@@ -1283,7 +1283,7 @@ pub fn emoji_to_tex_key(emoji: &str) -> &'static str {
     }
 }
 
-pub(super) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app_icon.png");
+pub(super) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/zalo_pc_icon.png");
 
 /// Decode the embedded 256x256 RGBA application icon for the OS window/taskbar (`ViewportBuilder::with_icon`).
 pub fn load_app_icon() -> Option<egui::IconData> {
@@ -1452,7 +1452,10 @@ pub(super) fn load_app_logo_texture(ctx: &egui::Context) -> Option<TextureHandle
     let (w, h) = img.dimensions();
     let color_img =
         egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
-    Some(ctx.load_texture("zalo_app_logo", color_img, TextureOptions::LINEAR))
+    let mut opts = TextureOptions::LINEAR;
+    // Hardware trilinear mipmapping keeps the 256px logo crisp when drawn at 18px in the titlebar.
+    opts.mipmap_mode = Some(egui::TextureFilter::Linear);
+    Some(ctx.load_texture("zalo_app_logo", color_img, opts))
 }
 
 pub(super) fn load_default_emoji_textures(ctx: &egui::Context) -> HashMap<String, TextureHandle> {
