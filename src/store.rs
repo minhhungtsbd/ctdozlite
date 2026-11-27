@@ -611,7 +611,25 @@ impl MessageStore {
                 tg_key TEXT PRIMARY KEY,
                 zalo_msg_id TEXT NOT NULL DEFAULT '',
                 ts INTEGER NOT NULL DEFAULT 0
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS tg_topic_map (
+                thread_id TEXT PRIMARY KEY,
+                tg_chat_id TEXT NOT NULL DEFAULT '',
+                tg_topic_id INTEGER NOT NULL DEFAULT 0,
+                thread_name TEXT NOT NULL DEFAULT '',
+                is_group INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_tg_topic_lookup ON tg_topic_map(tg_chat_id, tg_topic_id);
+            CREATE TABLE IF NOT EXISTS tg_msg_map (
+                zalo_msg_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL DEFAULT '',
+                tg_chat_id TEXT NOT NULL DEFAULT '',
+                tg_topic_id INTEGER NOT NULL DEFAULT 0,
+                tg_msg_id INTEGER NOT NULL DEFAULT 0,
+                ts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_tg_msg_by_tg ON tg_msg_map(tg_chat_id, tg_msg_id);",
         )?;
         Ok(())
     }
@@ -931,6 +949,220 @@ impl MessageStore {
         let _ = Self::ensure_script_schema(&self.conn);
         self.conn.execute("DELETE FROM bridge_files WHERE msg_id = ?1", rusqlite::params![msg_id])?;
         Ok(())
+    }
+
+    /// Look up the Telegram Forum Topic mapped to a Zalo conversation.
+    pub fn tg_topic_get(&self, thread_id: &str) -> Option<crate::tg_bridge::TgTopicMapping> {
+        if thread_id.is_empty() {
+            return None;
+        }
+        let _ = Self::ensure_script_schema(&self.conn);
+        self.conn
+            .query_row(
+                "SELECT thread_id, tg_chat_id, tg_topic_id, thread_name, is_group, updated_at
+                 FROM tg_topic_map WHERE thread_id = ?1",
+                params![thread_id],
+                |row| {
+                    Ok(crate::tg_bridge::TgTopicMapping {
+                        thread_id: row.get(0)?,
+                        tg_chat_id: row.get(1)?,
+                        tg_topic_id: row.get(2)?,
+                        thread_name: row.get(3)?,
+                        is_group: row.get::<_, i64>(4).unwrap_or(0) != 0,
+                        updated_at: row.get(5)?,
+                    })
+                },
+            )
+            .ok()
+    }
+
+    /// Reverse lookup: find which Zalo conversation is linked to `(tg_chat_id, tg_topic_id)`.
+    pub fn tg_topic_find_by_tg(
+        &self,
+        tg_chat_id: &str,
+        tg_topic_id: i64,
+    ) -> Option<crate::tg_bridge::TgTopicMapping> {
+        if tg_chat_id.is_empty() {
+            return None;
+        }
+        let _ = Self::ensure_script_schema(&self.conn);
+        self.conn
+            .query_row(
+                "SELECT thread_id, tg_chat_id, tg_topic_id, thread_name, is_group, updated_at
+                 FROM tg_topic_map WHERE tg_chat_id = ?1 AND tg_topic_id = ?2",
+                params![tg_chat_id, tg_topic_id],
+                |row| {
+                    Ok(crate::tg_bridge::TgTopicMapping {
+                        thread_id: row.get(0)?,
+                        tg_chat_id: row.get(1)?,
+                        tg_topic_id: row.get(2)?,
+                        thread_name: row.get(3)?,
+                        is_group: row.get::<_, i64>(4).unwrap_or(0) != 0,
+                        updated_at: row.get(5)?,
+                    })
+                },
+            )
+            .ok()
+    }
+
+    /// Persist a 1-to-1 Zalo conversation <-> Telegram Forum Topic mapping.
+    pub fn tg_topic_upsert(&mut self, m: &crate::tg_bridge::TgTopicMapping) -> Result<()> {
+        if m.thread_id.is_empty() || m.tg_chat_id.is_empty() {
+            return Ok(());
+        }
+        let _ = Self::ensure_script_schema(&self.conn);
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM tg_topic_map
+             WHERE tg_chat_id = ?1 AND tg_topic_id = ?2 AND thread_id != ?3",
+            params![m.tg_chat_id, m.tg_topic_id, m.thread_id],
+        )?;
+        tx.execute(
+            "INSERT INTO tg_topic_map (thread_id, tg_chat_id, tg_topic_id, thread_name, is_group, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                tg_chat_id = excluded.tg_chat_id,
+                tg_topic_id = excluded.tg_topic_id,
+                thread_name = excluded.thread_name,
+                is_group = excluded.is_group,
+                updated_at = excluded.updated_at",
+            params![
+                m.thread_id,
+                m.tg_chat_id,
+                m.tg_topic_id,
+                m.thread_name,
+                i64::from(m.is_group),
+                m.updated_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove a stale topic mapping (e.g. when a Telegram topic was deleted manually).
+    pub fn tg_topic_delete(&mut self, thread_id: &str) -> Result<()> {
+        let _ = Self::ensure_script_schema(&self.conn);
+        self.conn.execute(
+            "DELETE FROM tg_topic_map WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        Ok(())
+    }
+
+    /// List all mapped Telegram topics for diagnostics and Settings display.
+    pub fn tg_topic_list(&self) -> Vec<crate::tg_bridge::TgTopicMapping> {
+        let _ = Self::ensure_script_schema(&self.conn);
+        let mut stmt = match self.conn.prepare(
+            "SELECT thread_id, tg_chat_id, tg_topic_id, thread_name, is_group, updated_at
+             FROM tg_topic_map ORDER BY updated_at DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([], |row| {
+            Ok(crate::tg_bridge::TgTopicMapping {
+                thread_id: row.get(0)?,
+                tg_chat_id: row.get(1)?,
+                tg_topic_id: row.get(2)?,
+                thread_name: row.get(3)?,
+                is_group: row.get::<_, i64>(4).unwrap_or(0) != 0,
+                updated_at: row.get(5)?,
+            })
+        })
+        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// Return `true` when `zalo_msg_id` has already been synced to Telegram.
+    pub fn tg_msg_has_zalo(&self, zalo_msg_id: &str) -> bool {
+        if zalo_msg_id.is_empty() {
+            return false;
+        }
+        let _ = Self::ensure_script_schema(&self.conn);
+        self.conn
+            .query_row(
+                "SELECT 1 FROM tg_msg_map WHERE zalo_msg_id = ?1",
+                params![zalo_msg_id],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+
+    /// Look up the Telegram `message_id` corresponding to a Zalo `msg_id` (for reply chains).
+    pub fn tg_msg_get_tg_id(&self, zalo_msg_id: &str) -> Option<i64> {
+        if zalo_msg_id.is_empty() {
+            return None;
+        }
+        let _ = Self::ensure_script_schema(&self.conn);
+        self.conn
+            .query_row(
+                "SELECT tg_msg_id FROM tg_msg_map WHERE zalo_msg_id = ?1",
+                params![zalo_msg_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+            .filter(|&id| id > 0)
+    }
+
+    /// Look up the Zalo `msg_id` corresponding to a Telegram message (for reverse reply/echo guard).
+    pub fn tg_msg_get_zalo_id(&self, tg_chat_id: &str, tg_msg_id: i64) -> Option<String> {
+        if tg_chat_id.is_empty() || tg_msg_id <= 0 {
+            return None;
+        }
+        let _ = Self::ensure_script_schema(&self.conn);
+        self.conn
+            .query_row(
+                "SELECT zalo_msg_id FROM tg_msg_map WHERE tg_chat_id = ?1 AND tg_msg_id = ?2",
+                params![tg_chat_id, tg_msg_id],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Record a synced Zalo <-> Telegram message pair (idempotent upsert).
+    pub fn tg_msg_put(
+        &mut self,
+        zalo_msg_id: &str,
+        thread_id: &str,
+        tg_chat_id: &str,
+        tg_topic_id: i64,
+        tg_msg_id: i64,
+    ) -> Result<()> {
+        if zalo_msg_id.is_empty() {
+            return Ok(());
+        }
+        let _ = Self::ensure_script_schema(&self.conn);
+        self.conn.execute(
+            "INSERT INTO tg_msg_map (zalo_msg_id, thread_id, tg_chat_id, tg_topic_id, tg_msg_id, ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(zalo_msg_id) DO UPDATE SET
+                tg_chat_id = excluded.tg_chat_id,
+                tg_topic_id = excluded.tg_topic_id,
+                tg_msg_id = excluded.tg_msg_id,
+                ts = excluded.ts",
+            params![
+                zalo_msg_id,
+                thread_id,
+                tg_chat_id,
+                tg_topic_id,
+                tg_msg_id,
+                crate::login::unix_now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Total synced messages recorded for the active account.
+    pub fn tg_msg_count(&self) -> usize {
+        let _ = Self::ensure_script_schema(&self.conn);
+        self.conn
+            .query_row("SELECT COUNT(*) FROM tg_msg_map", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap_or(0)
+            .max(0) as usize
     }
 
     pub fn thread_kv_list(&self, thread_id: &str) -> Vec<String> {
