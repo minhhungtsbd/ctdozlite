@@ -137,6 +137,7 @@ mod win32_frameless {
     const GWL_EXSTYLE: i32 = -20;
     const GWLP_WNDPROC: i32 = -4;
 
+    const WM_ERASEBKGND: u32 = 0x0014;
     const WM_STYLECHANGING: u32 = 0x007C;
     const WM_NCDESTROY: u32 = 0x0082;
 
@@ -322,6 +323,10 @@ mod win32_frameless {
         w_param: usize,
         l_param: isize,
     ) -> isize {
+        if msg == WM_ERASEBKGND {
+            // Suppress GDI background erase so OpenGL swap buffers never flash during repaints.
+            return 1;
+        }
         if msg == WM_STYLECHANGING && l_param != 0 {
             // Win32 places `GWL_STYLE` (-16) / `GWL_EXSTYLE` (-20) in the low 32 bits of `w_param`.
             let style_kind = w_param as i32;
@@ -1245,6 +1250,8 @@ pub(crate) struct AppSettings {
     friend_src_card: bool,
     // 3. Giao diện
     pub(crate) theme_mode: String, // "light" | "dark" | "system"
+    #[serde(default = "default_ui_style")]
+    pub(crate) ui_style: String, // "modern" | "zalo_pc"
     pub(crate) use_avatar_as_wallpaper: bool,
     pub(crate) font_family: String,
     pub(crate) font_scale: f32,
@@ -1282,6 +1289,12 @@ pub(crate) struct AppSettings {
     suggest_mentions: bool,
     enable_gif_search: bool,
     enable_sticker_keyword_search: bool,
+    #[serde(default = "settings_default_true")]
+    pub(crate) show_recent_icons: bool,
+    #[serde(default)]
+    pub(crate) recent_emojis: Vec<String>,
+    #[serde(default)]
+    pub(crate) recent_stickers: Vec<crate::chat::StickerItem>,
     // 7. Thiết bị cuộc gọi (Mic & Camera)
     selected_mic_device: String,
     selected_camera_device: String,
@@ -1345,6 +1358,7 @@ impl Default for AppSettings {
             friend_src_group: true,
             friend_src_card: true,
             theme_mode: "dark".into(),
+            ui_style: default_ui_style(),
             use_avatar_as_wallpaper: false,
             font_family: "default".into(),
             font_scale: 1.0,
@@ -1373,6 +1387,9 @@ impl Default for AppSettings {
             suggest_mentions: true,
             enable_gif_search: true,
             enable_sticker_keyword_search: true,
+            show_recent_icons: true,
+            recent_emojis: Vec::new(),
+            recent_stickers: Vec::new(),
             selected_mic_device: String::new(),
             selected_camera_device: String::new(),
             mic_gain_percent: 100,
@@ -1417,6 +1434,31 @@ impl AppSettings {
         } else {
             self.scroll_speed.clamp(0.5, 4.0)
         }
+    }
+
+    pub(crate) fn is_zalo_pc_ui(&self) -> bool {
+        self.ui_style == "zalo_pc"
+    }
+
+    /// Record an emoji as most recently used (deduplicated, capped at 24 entries).
+    pub(crate) fn record_recent_emoji(&mut self, emoji: &str) {
+        let trimmed = emoji.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_emojis.retain(|e| e != trimmed);
+        self.recent_emojis.insert(0, trimmed.to_string());
+        self.recent_emojis.truncate(24);
+        self.save();
+    }
+
+    /// Record a sticker as most recently used (deduplicated by pack+id, capped at 24 entries).
+    pub(crate) fn record_recent_sticker(&mut self, item: crate::chat::StickerItem) {
+        self.recent_stickers
+            .retain(|s| !(s.cate_id == item.cate_id && s.sticker_id == item.sticker_id));
+        self.recent_stickers.insert(0, item);
+        self.recent_stickers.truncate(24);
+        self.save();
     }
 
     fn load() -> Self {
@@ -1602,6 +1644,7 @@ pub struct ZaloGuiApp {
     sticker_picker_open: bool,
     sticker_tab: StickerTab,
     sticker_textures: HashMap<String, TextureHandle>,
+    pending_texture_uploads: std::collections::VecDeque<(String, egui::ColorImage)>,
     texture_lru: crate::media_resources::ResourceLru,
     last_frame_textures: HashSet<String>,
     loading_stickers: HashSet<String>,
@@ -1857,7 +1900,8 @@ impl ZaloGuiApp {
             loaded_settings.block_seen,
         );
         let dark_mode = resolve_dark_mode(&loaded_settings.theme_mode, &cc.egui_ctx);
-        let mut initial_palette = ThemePalette::load_with_custom_override(dark_mode);
+        let mut initial_palette =
+            ThemePalette::load_with_style(dark_mode, loaded_settings.is_zalo_pc_ui());
         initial_palette.apply_custom_colors(
             loaded_settings.custom_primary_color.as_deref(),
             loaded_settings.custom_accent_color.as_deref(),
@@ -1997,7 +2041,10 @@ impl ZaloGuiApp {
             sticker_picker_open: false,
             sticker_tab: StickerTab::Popular,
             sticker_textures: HashMap::new(),
-            texture_lru: crate::media_resources::ResourceLru::new(64 * 1024 * 1024),
+            pending_texture_uploads: std::collections::VecDeque::new(),
+            texture_lru: crate::media_resources::ResourceLru::new(
+                crate::media_resources::TEXTURE_BUDGET,
+            ),
             last_frame_textures: HashSet::new(),
             loading_stickers: HashSet::new(),
             failed_stickers: HashMap::new(),
@@ -2237,6 +2284,26 @@ pub(crate) fn record_sticker_fetch_failure(
 thread_local! {
     static FRAME_TOUCHED_TEXTURES: std::cell::RefCell<HashSet<String>> =
         std::cell::RefCell::new(HashSet::new());
+    static PHOTO_DIMS_CACHE: std::cell::RefCell<HashMap<String, [usize; 2]>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+pub(crate) fn record_photo_dims(key: &str, size: [usize; 2]) {
+    if size[0] <= 2 || size[1] <= 2 {
+        return;
+    }
+    PHOTO_DIMS_CACHE.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            if map.len() > 2048 && !map.contains_key(key) {
+                map.clear();
+            }
+            map.insert(key.to_owned(), size);
+        }
+    });
+}
+
+pub(crate) fn lookup_photo_dims(key: &str) -> Option<[usize; 2]> {
+    PHOTO_DIMS_CACHE.with(|cell| cell.try_borrow().ok()?.get(key).copied())
 }
 
 pub(crate) fn mark_texture_used(key: &str) {
@@ -2280,16 +2347,21 @@ pub(crate) fn queue_sticker_fetch(
 }
 
 impl ZaloGuiApp {
-    /// Ask the worker to save a photo/video into the OS Downloads folder, ignoring repeat
-    /// clicks while the same URL is still being saved.
+    /// Ask the worker to save a photo/video into the configured download folder, ignoring
+    /// repeat clicks while the same URL is still being saved.
     pub(super) fn save_media(&mut self, url: String, file_name: String) {
         if !self.saving_media.insert(url.clone()) {
             self.show_toast("⏳ Đang tải, vui lòng chờ…");
             return;
         }
-        self.show_toast("⏳ Đang tải về thư mục Downloads…");
+        self.show_toast("⏳ Đang tải về thư mục lưu file…");
+        let download_dir = self.settings.download_dir.clone();
         if let Some(tx) = WORKER_TX.get() {
-            let _ = tx.send(WorkerCmd::SaveMedia { url, file_name });
+            let _ = tx.send(WorkerCmd::SaveMedia {
+                url,
+                file_name,
+                download_dir,
+            });
         }
     }
 
@@ -2305,7 +2377,7 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn refresh_cached_palette(&mut self) {
-        let mut pal = ThemePalette::load_with_custom_override(self.dark_mode);
+        let mut pal = ThemePalette::load_with_style(self.dark_mode, self.settings.is_zalo_pc_ui());
         pal.apply_custom_colors(
             self.settings.custom_primary_color.as_deref(),
             self.settings.custom_accent_color.as_deref(),
@@ -3989,28 +4061,10 @@ impl ZaloGuiApp {
                 GuiEvent::StickerImageReady { key, image } => {
                     self.loading_stickers.remove(&key);
                     self.failed_stickers.remove(&key);
-                    // Avatars and thumbnails are drawn far below their pixel size; without
-                    // mipmaps the downscale aliases into a grainy image. Live call frames are
-                    // replaced every frame, so they skip the mipmap generation cost.
-                    let options = if key.starts_with("call_") {
-                        TextureOptions::LINEAR
-                    } else {
-                        TextureOptions {
-                            mipmap_mode: Some(egui::TextureFilter::Linear),
-                            ..TextureOptions::LINEAR
-                        }
-                    };
-                    let bytes = (image.size[0] as u64)
-                        .saturating_mul(image.size[1] as u64)
-                        .saturating_mul(4);
-                    let tex = ctx.load_texture(&key, image, options);
-                    self.sticker_textures.insert(key.clone(), tex);
-                    for evicted_key in
-                        self.texture_lru
-                            .insert_protecting(key, bytes, &self.last_frame_textures)
-                    {
-                        self.sticker_textures.remove(&evicted_key);
+                    if key.starts_with("thumb_") {
+                        record_photo_dims(&key, image.size);
                     }
+                    self.pending_texture_uploads.push_back((key, image));
                 }
                 GuiEvent::StickerImageFailed { key } => {
                     self.loading_stickers.remove(&key);
@@ -4855,11 +4909,9 @@ impl ZaloGuiApp {
                 },
                 GuiEvent::MediaSaved { url, result } => {
                     self.saving_media.remove(&url);
-                    // No file-manager pop-up here: Downloads is usually large and slow to open,
-                    // and the user stays in the chat; the toast carries the path instead.
                     match result {
                         Ok((fname, path)) => self.show_toast_with_reveal(
-                            format!("✅ Đã lưu \"{fname}\" vào thư mục Downloads"),
+                            format!("✅ Đã lưu \"{fname}\" tại {path}"),
                             path,
                         ),
                         Err(e) => self.show_toast(format!("⚠️ Lỗi tải về: {e}")),
@@ -4930,6 +4982,48 @@ impl ZaloGuiApp {
                     self.script_logs_cache.insert(thread_id, logs);
                 }
             }
+        }
+        self.drain_pending_texture_uploads(ctx);
+    }
+
+    /// Upload at most a small batch of decoded textures per frame to prevent OpenGL stalls,
+    /// skip mipmap generation on photo/video/call frames to avoid Windows WGL flicker, and
+    /// protect freshly uploaded keys so they are never evicted before their first paint.
+    fn drain_pending_texture_uploads(&mut self, ctx: &egui::Context) {
+        const MAX_TEXTURES_PER_FRAME: usize = 4;
+        let mut uploaded = 0usize;
+        while uploaded < MAX_TEXTURES_PER_FRAME {
+            let Some((key, image)) = self.pending_texture_uploads.pop_front() else {
+                break;
+            };
+            let skip_mipmaps = key.starts_with("call_")
+                || key.starts_with("thumb_")
+                || key.starts_with("hd_")
+                || key.starts_with("vid_thumb_");
+            let options = if skip_mipmaps {
+                TextureOptions::LINEAR
+            } else {
+                TextureOptions {
+                    mipmap_mode: Some(egui::TextureFilter::Linear),
+                    ..TextureOptions::LINEAR
+                }
+            };
+            let bytes = (image.size[0] as u64)
+                .saturating_mul(image.size[1] as u64)
+                .saturating_mul(4);
+            let tex = ctx.load_texture(&key, image, options);
+            self.sticker_textures.insert(key.clone(), tex);
+            self.last_frame_textures.insert(key.clone());
+            for evicted_key in
+                self.texture_lru
+                    .insert_protecting(key, bytes, &self.last_frame_textures)
+            {
+                self.sticker_textures.remove(&evicted_key);
+            }
+            uploaded += 1;
+        }
+        if !self.pending_texture_uploads.is_empty() {
+            ctx.request_repaint();
         }
     }
 }
@@ -5009,6 +5103,23 @@ fn file_uri(path: &str) -> String {
 // ---------------------------------------------------------------------------
 
 impl eframe::App for ZaloGuiApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Scale mouse wheel deltas before egui::Context::begin_pass computes smooth_scroll_delta,
+        // so ScrollArea scrolls at native speed; skip when lightbox is open so zoom stays exact.
+        if self.image_viewer.is_some() {
+            return;
+        }
+        let scroll_scale = self.settings.normalized_scroll_speed();
+        if (scroll_scale - 1.0).abs() <= f32::EPSILON {
+            return;
+        }
+        for event in &mut raw_input.events {
+            if let egui::Event::MouseWheel { delta, .. } = event {
+                *delta *= scroll_scale;
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.update_frame(ctx, frame);
         self.color_emoji.paint(ctx);
@@ -5108,7 +5219,6 @@ impl ZaloGuiApp {
         }
 
         self.ime_just_committed = false;
-        let scroll_scale = self.settings.normalized_scroll_speed();
         ctx.input_mut(|i| {
             let mut ime_commit_in_frame = false;
             let mut ime_space_commit = false;
@@ -5162,9 +5272,6 @@ impl ZaloGuiApp {
 
             for event in &mut i.events {
                 match event {
-                    egui::Event::MouseWheel { delta, .. } => {
-                        *delta *= scroll_scale;
-                    }
                     egui::Event::Ime(egui::ImeEvent::Enabled) => {
                         self.ime_active = true;
                         was_composing = true;
@@ -6447,6 +6554,10 @@ fn default_scroll_speed() -> f32 {
     2.2
 }
 
+fn default_ui_style() -> String {
+    "modern".into()
+}
+
 pub(super) fn resolve_dark_mode(theme_mode: &str, ctx: &egui::Context) -> bool {
     match theme_mode {
         "light" => false,
@@ -6987,6 +7098,28 @@ mod tests {
         assert!((fast_scroll.normalized_scroll_speed() - 4.0).abs() < f32::EPSILON);
         fast_scroll.scroll_speed = -1.0;
         assert!((fast_scroll.normalized_scroll_speed() - 2.2).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn app_settings_zalo_pc_style_and_recent_icons() {
+        let mut settings = super::AppSettings::default();
+        assert!(!settings.is_zalo_pc_ui());
+        assert!(settings.show_recent_icons);
+        settings.ui_style = "zalo_pc".into();
+        assert!(settings.is_zalo_pc_ui());
+
+        settings.recent_emojis.push("🔥".into());
+        settings.recent_emojis.push("👍".into());
+        // Deduplicate & move to front without touching disk in unit test
+        settings.recent_emojis.retain(|e| e != "👍");
+        settings.recent_emojis.insert(0, "👍".into());
+        assert_eq!(settings.recent_emojis, vec!["👍", "🔥"]);
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded: super::AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(loaded.is_zalo_pc_ui());
+        assert!(loaded.show_recent_icons);
+        assert_eq!(loaded.recent_emojis, vec!["👍", "🔥"]);
     }
 }
 

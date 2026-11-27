@@ -634,12 +634,14 @@ pub enum WorkerCmd {
         file_name: String,
         download_dir: String,
     },
-    /// Save a photo or video into the OS user's Downloads folder
-    /// ([`crate::account_manager::os_downloads_dir`]); answered with `GuiEvent::MediaSaved`.
+    /// Save a photo or video into the configured download folder (falling back to OS Downloads);
+    /// answered with `GuiEvent::MediaSaved`.
     SaveMedia {
         url: String,
         /// Display name or title; used as the file name when it looks like one.
         file_name: String,
+        /// User-configured download directory from Settings; empty falls back to OS Downloads.
+        download_dir: String,
     },
     /// Tải bytes tài liệu (giới hạn 10MB) + trích text xem trước trong app.
     FetchDocPreview {
@@ -5004,14 +5006,23 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::SaveMedia { url, file_name } => {
+                        WorkerCmd::SaveMedia {
+                            url,
+                            file_name,
+                            download_dir,
+                        } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let client = session_clone.lock().await.http.clone();
-                                let result =
-                                    save_media_to_downloads(&client, &url, &file_name).await;
+                                let result = save_media_to_downloads(
+                                    &client,
+                                    &url,
+                                    &file_name,
+                                    &download_dir,
+                                )
+                                .await;
                                 let _ = gui_tx_clone.send(GuiEvent::MediaSaved { url, result });
                                 ctx_clone.request_repaint();
                             });
@@ -5468,12 +5479,13 @@ fn write_unique_file(
     Ok((final_name, dest_path.display().to_string()))
 }
 
-/// Download a photo or video and save it straight into the OS Downloads folder (no
-/// per-account subfolder), so saved media sits where the user's other downloads are.
+/// Download a photo or video and save it into `download_dir` when set, falling back to the
+/// OS Downloads folder.
 async fn save_media_to_downloads(
     client: &reqwest::Client,
     url: &str,
     hint: &str,
+    download_dir: &str,
 ) -> Result<(String, String), String> {
     let resp = client
         .get(url)
@@ -5494,7 +5506,11 @@ async fn save_media_to_downloads(
         .await
         .map_err(|e| format!("Lỗi đọc dữ liệu tập tin: {e}"))?;
     let name = media_file_name(hint, url, &content_type, crate::login::unix_now());
-    let target_dir = crate::account_manager::os_downloads_dir();
+    let target_dir = if !download_dir.trim().is_empty() {
+        std::path::PathBuf::from(download_dir.trim())
+    } else {
+        crate::account_manager::os_downloads_dir()
+    };
     tokio::task::spawn_blocking(move || write_unique_file(&target_dir, &name, &bytes))
         .await
         .map_err(|e| format!("Lỗi tác vụ lưu file: {e}"))?

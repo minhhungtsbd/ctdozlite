@@ -1867,6 +1867,39 @@ impl ZaloGuiApp {
                                                             }
                                                         });
                                                     });
+                                                    if let Ok(app_data_cwd) = std::env::current_dir() {
+                                                        let app_data_str = app_data_cwd.display().to_string();
+                                                        ui.add_space(6.0);
+                                                        ui.label(
+                                                            RichText::new("Thư mục dữ liệu ứng dụng (phiên, lịch sử SQLite, cache):")
+                                                                .color(pal.text_secondary)
+                                                                .size(11.8),
+                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new(truncate_chars(&app_data_str, 40))
+                                                                    .size(11.5)
+                                                                    .color(pal.text_muted),
+                                                            )
+                                                            .on_hover_text(&app_data_str);
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                if ui.small_button("Mở").clicked() {
+                                                                    #[cfg(target_os = "windows")]
+                                                                    let _ = std::process::Command::new("explorer")
+                                                                        .arg(&app_data_cwd)
+                                                                        .spawn();
+                                                                    #[cfg(target_os = "macos")]
+                                                                    let _ = std::process::Command::new("open")
+                                                                        .arg(&app_data_cwd)
+                                                                        .spawn();
+                                                                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                                                                    let _ = std::process::Command::new("xdg-open")
+                                                                        .arg(&app_data_cwd)
+                                                                        .spawn();
+                                                                }
+                                                            });
+                                                        });
+                                                    }
                                                     ui.add_space(8.0);
                                                     ui.horizontal(|ui| {
                                                         ui.label(RichText::new("Dịch tin nhắn sang ngôn ngữ:").color(pal.text_primary).size(13.2));
@@ -2517,7 +2550,99 @@ impl ZaloGuiApp {
                                                 });
                                         }
                                         SettingsTab::Appearance => {
-                                            ui.label(RichText::new("Cài đặt giao diện").color(pal.text_primary).size(13.5).strong());
+                                            ui.label(RichText::new("Phong cách giao diện").color(pal.text_primary).size(13.5).strong());
+                                            ui.add_space(6.0);
+                                            egui::Frame::none()
+                                                .fill(pal.bg_elevated)
+                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .rounding(Rounding::same(10.0))
+                                                .inner_margin(Margin::symmetric(14.0, 12.0))
+                                                .show(ui, |ui| {
+                                                    let card_avail_w = (inner_w - 28.0).max(160.0);
+                                                    ui.set_min_width(card_avail_w);
+                                                    ui.set_max_width(card_avail_w);
+                                                    ui.horizontal(|ui| {
+                                                        let half_w = ((card_avail_w - 12.0) * 0.5).max(110.0);
+                                                        for (style_key, title, desc, is_pc) in [
+                                                            (
+                                                                "zalo_pc",
+                                                                "Zalo thuần PC",
+                                                                "Thanh xanh Zalo, bố cục gọn giống Zalo PC gốc",
+                                                                true,
+                                                            ),
+                                                            (
+                                                                "modern",
+                                                                "Hiện đại (ctdozlite)",
+                                                                "Giao diện tối giản mặc định của ctdozlite",
+                                                                false,
+                                                            ),
+                                                        ] {
+                                                            let is_sel = self.settings.ui_style == style_key;
+                                                            let (r, resp) = ui.allocate_exact_size(
+                                                                Vec2::new(half_w, 64.0),
+                                                                Sense::click(),
+                                                            );
+                                                            let bg = if is_sel {
+                                                                pal.bg_selected
+                                                            } else if resp.hovered() {
+                                                                pal.bg_hover
+                                                            } else {
+                                                                pal.bg_app
+                                                            };
+                                                            let stroke_col = if is_sel {
+                                                                pal.primary
+                                                            } else {
+                                                                pal.border
+                                                            };
+                                                            ui.painter().rect_filled(r, Rounding::same(8.0), bg);
+                                                            ui.painter().rect_stroke(
+                                                                r,
+                                                                Rounding::same(8.0),
+                                                                Stroke::new(if is_sel { 2.0_f32 } else { 1.0_f32 }, stroke_col),
+                                                            );
+                                                            let bar_r = Rect::from_min_size(
+                                                                Pos2::new(r.left() + 8.0, r.top() + 10.0),
+                                                                Vec2::new(8.0, r.height() - 20.0),
+                                                            );
+                                                            ui.painter().rect_filled(
+                                                                bar_r,
+                                                                Rounding::same(3.0),
+                                                                if is_pc {
+                                                                    Color32::from_rgb(0, 145, 255)
+                                                                } else {
+                                                                    pal.border
+                                                                },
+                                                            );
+                                                            ui.painter().text(
+                                                                Pos2::new(r.left() + 24.0, r.top() + 20.0),
+                                                                egui::Align2::LEFT_CENTER,
+                                                                title,
+                                                                FontId::proportional(13.0),
+                                                                pal.text_primary,
+                                                            );
+                                                            ui.painter().text(
+                                                                Pos2::new(r.left() + 24.0, r.top() + 42.0),
+                                                                egui::Align2::LEFT_CENTER,
+                                                                truncate_chars(desc, 34),
+                                                                FontId::proportional(10.8),
+                                                                pal.text_secondary,
+                                                            );
+                                                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                                                                && !is_sel
+                                                            {
+                                                                self.settings.ui_style = style_key.into();
+                                                                if is_pc && self.settings.theme_mode == "dark" {
+                                                                    self.settings.theme_mode = "light".into();
+                                                                    self.dark_mode = false;
+                                                                }
+                                                                theme_switched = true;
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                            ui.add_space(14.0);
+
+                                            ui.label(RichText::new("Chế độ màu sáng / tối").color(pal.text_primary).size(13.5).strong());
                                             ui.add_space(8.0);
                                             egui::Frame::none()
                                                 .fill(pal.bg_elevated)
@@ -3617,6 +3742,20 @@ impl ZaloGuiApp {
                                                         ui.label(RichText::new("Gợi ý nhãn dán phù hợp khi soạn tin nhắn").color(pal.text_primary).size(13.2));
                                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                             render_toggle_switch(ui, &mut self.settings.suggest_stickers_while_typing, pal);
+                                                        });
+                                                    });
+                                                    ui.add_space(8.0);
+                                                    ui.separator();
+                                                    ui.add_space(8.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.label(RichText::new("Hiển thị icon & nhãn dán dùng gần đây").color(pal.text_primary).size(13.2).strong());
+                                                            ui.label(RichText::new("Hiện mục Gần đây trong khung Biểu tượng & Nhãn dán để chọn nhanh").color(pal.text_secondary).size(11.5));
+                                                        });
+                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                            if render_toggle_switch(ui, &mut self.settings.show_recent_icons, pal).changed() {
+                                                                self.settings.save();
+                                                            }
                                                         });
                                                     });
                                                 });
@@ -8316,17 +8455,31 @@ impl ZaloGuiApp {
             (340.0_f32.min(max_stage_w), 220.0_f32.min(max_stage_h), None)
         };
 
-        // Mouse-wheel zoom (zooms smoothly around cursor without clamping disp_w/disp_h to max_stage)
-        let scroll_y = ctx.input(|i| {
-            if i.raw_scroll_delta.y.abs() > 0.1 {
-                i.raw_scroll_delta.y
-            } else {
-                i.smooth_scroll_delta.y
-            }
+        // Use discrete MouseWheel events rather than `smooth_scroll_delta`, which decays across
+        // 15+ frames after a single wheel click and would repeatedly multiply zoom.
+        let wheel_notches: f32 = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|ev| match ev {
+                    egui::Event::MouseWheel { unit, delta, .. } => {
+                        let dy = delta.y;
+                        if dy.abs() <= f32::EPSILON {
+                            None
+                        } else {
+                            Some(match unit {
+                                egui::MouseWheelUnit::Line => dy / 3.0,
+                                egui::MouseWheelUnit::Point => dy / 50.0,
+                                egui::MouseWheelUnit::Page => dy,
+                            })
+                        }
+                    }
+                    _ => None,
+                })
+                .sum()
         });
-        if scroll_y.abs() > 0.1 {
+        if wheel_notches.abs() > 0.01 {
             let old_zoom = viewer.zoom;
-            let factor = if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
+            let factor = compute_lightbox_zoom_factor(wheel_notches);
             let new_zoom = (old_zoom * factor).clamp(0.25, 8.0);
             if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
                 if stage_area_rect.contains(ptr) {
@@ -9244,10 +9397,14 @@ impl ZaloGuiApp {
                                 if ui
                                     .add(save_btn)
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Lưu video vào thư mục Downloads")
+                                    .on_hover_text("Lưu video vào thư mục lưu file đã chọn")
                                     .clicked()
                                 {
-                                    let download_dir = crate::account_manager::os_downloads_dir();
+                                    let download_dir = if !self.settings.download_dir.trim().is_empty() {
+                                        std::path::PathBuf::from(self.settings.download_dir.trim())
+                                    } else {
+                                        crate::account_manager::os_downloads_dir()
+                                    };
                                     let _ = std::fs::create_dir_all(&download_dir);
                                     let dest_name = if viewer.title.ends_with(".mp4") {
                                         viewer.title.clone()
@@ -11339,6 +11496,14 @@ fn extract_markdown_links_inline(s: &str) -> String {
     out
 }
 
+/// Compute a bounded per-frame lightbox zoom multiplier from normalized mouse-wheel notches.
+pub(crate) fn compute_lightbox_zoom_factor(notches: f32) -> f32 {
+    if !notches.is_finite() || notches.abs() <= f32::EPSILON {
+        return 1.0;
+    }
+    1.12_f32.powf(notches.clamp(-2.0, 2.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11406,5 +11571,15 @@ mod tests {
         let raw = "Hẹn giờ gửi tin nhắn ([#38](https://github.com/ctdoteam1110/ctdozlite/issues/38)), REST API ([#35](https://github.com/ctdoteam1110/ctdozlite/issues/35))";
         let cleaned = extract_markdown_links_inline(raw);
         assert_eq!(cleaned, "Hẹn giờ gửi tin nhắn (#38), REST API (#35)");
+    }
+
+    #[test]
+    fn lightbox_zoom_factor_is_smooth_and_bounded() {
+        assert!((compute_lightbox_zoom_factor(0.0) - 1.0).abs() < 1e-6);
+        assert!((compute_lightbox_zoom_factor(f32::NAN) - 1.0).abs() < 1e-6);
+        assert!((compute_lightbox_zoom_factor(1.0) - 1.12).abs() < 1e-4);
+        assert!((compute_lightbox_zoom_factor(-1.0) - (1.0 / 1.12)).abs() < 1e-4);
+        assert!(compute_lightbox_zoom_factor(50.0) < 1.30);
+        assert!(compute_lightbox_zoom_factor(-50.0) > 0.75);
     }
 }

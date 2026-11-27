@@ -1976,6 +1976,7 @@ pub(super) fn render_message_body(
             max_text_width,
             sticker_textures,
             loading_stickers,
+            failed_stickers,
             emoji_textures,
         );
     }
@@ -2120,9 +2121,21 @@ pub(super) fn render_message_body(
                     }
                 }
             } else {
-                // Loading / Placeholder frame with visual image icon and loading feedback
-                let disp_w = max_text_width.min(280.0).max(110.0);
-                let disp_h = 150.0_f32;
+                // Loading / Placeholder frame: reuse cached aspect dimensions when known so
+                // reloading an evicted photo never shifts surrounding messages.
+                let (disp_w, disp_h) = if let Some([tw, th]) = crate::gui::lookup_photo_dims(&key) {
+                    let tw_f = tw.max(1) as f32;
+                    let th_f = th.max(1) as f32;
+                    let max_w = max_text_width.min(360.0).max(110.0);
+                    let max_h = 340.0_f32;
+                    let scale = (max_w / tw_f).min(max_h / th_f).min(1.0);
+                    (
+                        (tw_f * scale).clamp(max_w.min(140.0), max_w),
+                        (th_f * scale).clamp(90.0_f32.min(max_h), max_h),
+                    )
+                } else {
+                    (max_text_width.min(280.0).max(110.0), 200.0_f32)
+                };
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(disp_w, disp_h), Sense::click());
                 let is_hover = resp.hovered();
@@ -4215,6 +4228,7 @@ fn render_photo_album_grid(
     max_text_width: f32,
     sticker_textures: &HashMap<String, TextureHandle>,
     loading_stickers: &mut HashSet<String>,
+    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
     emoji_textures: &HashMap<String, TextureHandle>,
 ) -> Option<BubbleAction> {
     let mut action = None;
@@ -4233,14 +4247,13 @@ fn render_photo_album_grid(
                     continue;
                 };
                 let key = format!("thumb_{}", crate::crypto::md5_hex(thumb_url));
-                if !sticker_textures.contains_key(&key) && loading_stickers.insert(key.clone()) {
-                    if let Some(tx) = WORKER_TX.get() {
-                        let _ = tx.send(WorkerCmd::FetchStickerImage {
-                            key: key.clone(),
-                            url: thumb_url.to_string(),
-                        });
-                    }
-                }
+                crate::gui::queue_sticker_fetch(
+                    sticker_textures,
+                    loading_stickers,
+                    failed_stickers,
+                    key.clone(),
+                    thumb_url.to_string(),
+                );
                 let open_target = m
                     .link_url
                     .as_deref()
@@ -4560,6 +4573,13 @@ pub(super) fn render_chat_bubble(
                 let scale = (max_w / tw_f).min(max_h / th_f).min(1.0);
                 (tw_f * scale).clamp(max_w.min(140.0), max_w).ceil()
             }
+        } else if let Some([tw, th]) = crate::gui::lookup_photo_dims(&tkey) {
+            let tw_f = tw.max(1) as f32;
+            let th_f = th.max(1) as f32;
+            let max_w = max_text_width.min(360.0).max(110.0);
+            let max_h = 340.0_f32;
+            let scale = (max_w / tw_f).min(max_h / th_f).min(1.0);
+            (tw_f * scale).clamp(max_w.min(140.0), max_w).ceil()
         } else {
             max_text_width.min(280.0).max(110.0)
         };
@@ -4816,7 +4836,7 @@ pub(super) fn render_chat_bubble(
                 } else {
                     Stroke::NONE
                 };
-                let rounding = Rounding::same(12.0);
+                let rounding = Rounding::same(pal.bubble_rounding);
 
                 let mut card_action = None;
                 let mut quote_action = None;
@@ -5031,7 +5051,7 @@ pub(super) fn render_chat_bubble(
             } else {
                 Stroke::new(1.0_f32, pal.bubble_in_border)
             };
-            let rounding = Rounding::same(12.0);
+            let rounding = Rounding::same(pal.bubble_rounding);
 
             ui.vertical(|ui| {
                 ui.set_max_width(total_bubble_w);
@@ -6762,6 +6782,7 @@ mod album_grid_tests {
                             300.0,
                             &HashMap::new(),
                             &mut HashSet::new(),
+                            &HashMap::new(),
                             &HashMap::new(),
                         );
                         // Three 98 pt tiles with 3 pt gaps; aim at the middle of the second.

@@ -6,12 +6,26 @@ use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StickerTab {
+    Recent,
+    Emoji,
     Popular,
     Onion,
     Pack(u64),
     Search,
     Store,
 }
+
+/// Curated Unicode emojis rendered via the Twemoji overlay in the Emoji picker tab.
+pub(super) const COMMON_EMOJIS: &[&str] = &[
+    "😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂", "🙂", "😉", "😊", "😇",
+    "🥰", "😍", "🤩", "😘", "😋", "😜", "🤪", "🤨", "🧐", "🤓", "😎", "🥳",
+    "😏", "😒", "😞", "😔", "😟", "😕", "🙁", "😣", "😖", "😫", "😩", "🥺",
+    "😢", "😭", "😤", "😠", "😡", "🤯", "😳", "🥵", "🥶", "😱", "😨", "😴",
+    "🤔", "🤭", "🤫", "🤥", "😶", "😐", "😑", "😬", "🙄", "😮", "😲", "🥱",
+    "👍", "👎", "👌", "✌️", "🤞", "🤟", "🤘", "👏", "🙌", "🙏", "🤝", "💪",
+    "❤️", "🧡", "💛", "💚", "💙", "💜", "💔", "💯", "🔥", "✨", "🎉", "🎊",
+    "🌹", "🌸", "🍀", "☕", "🍺", "🎂", "🎁", "📌", "✅", "❌", "⚠️", "⭐",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ThreadFilter {
@@ -933,6 +947,10 @@ impl ZaloGuiApp {
             .show(ui, |ui| {
                 ui.set_height(animated_h);
 
+                if !self.settings.show_recent_icons && self.sticker_tab == StickerTab::Recent {
+                    self.sticker_tab = StickerTab::Emoji;
+                }
+
                 // 1. Top Pack & Store Navigation Bar
                 ui.horizontal_wrapped(|ui| {
                     let store_count_lbl = if !self.sticker_store_packs.is_empty() {
@@ -941,12 +959,17 @@ impl ZaloGuiApp {
                         format!("{} Kho Nhãn Dán", lucide::STORE)
                     };
 
-                    for (tab, title) in [
-                        (StickerTab::Popular, format!("{} Phổ biến", lucide::FLAME)),
-                        (StickerTab::Onion, "Củ hành (30)".to_string()),
-                        (StickerTab::Search, format!("{} Tìm nhãn", lucide::SEARCH)),
-                        (StickerTab::Store, store_count_lbl),
-                    ] {
+                    let mut tabs: Vec<(StickerTab, String)> = Vec::with_capacity(6);
+                    if self.settings.show_recent_icons {
+                        tabs.push((StickerTab::Recent, format!("{} Gần đây", lucide::CLOCK)));
+                    }
+                    tabs.push((StickerTab::Emoji, format!("{} Biểu tượng", lucide::SMILE)));
+                    tabs.push((StickerTab::Popular, format!("{} Phổ biến", lucide::FLAME)));
+                    tabs.push((StickerTab::Onion, "Củ hành (30)".to_string()));
+                    tabs.push((StickerTab::Search, format!("{} Tìm nhãn", lucide::SEARCH)));
+                    tabs.push((StickerTab::Store, store_count_lbl));
+
+                    for (tab, title) in tabs {
                         let active = self.sticker_tab == tab;
                         let btn = egui::Button::new(
                             RichText::new(title)
@@ -1040,6 +1063,192 @@ impl ZaloGuiApp {
 
                 // 2. Tab Body
                 match self.sticker_tab {
+                    StickerTab::Recent => {
+                        let recent_emojis = self.settings.recent_emojis.clone();
+                        let recent_stickers = self.settings.recent_stickers.clone();
+                        if recent_emojis.is_empty() && recent_stickers.is_empty() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(32.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Chưa có biểu tượng hoặc nhãn dán nào dùng gần đây.",
+                                    )
+                                    .size(12.5)
+                                    .color(pal.text_muted),
+                                );
+                                ui.add_space(6.0);
+                                if ui
+                                    .button(format!("{} Mở danh sách Biểu tượng", lucide::SMILE))
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.sticker_tab = StickerTab::Emoji;
+                                }
+                            });
+                        } else {
+                            let mut picked_emoji: Option<String> = None;
+                            let mut clear_recent = false;
+                            egui::ScrollArea::vertical()
+                                .id_salt("recent_icons_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Biểu tượng dùng gần đây")
+                                                .size(11.8)
+                                                .color(pal.text_secondary)
+                                                .strong(),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button("Xóa lịch sử")
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    clear_recent = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    if !recent_emojis.is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                            for em in &recent_emojis {
+                                                let btn = egui::Button::new(
+                                                    RichText::new(em).size(20.0),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE)
+                                                .rounding(Rounding::same(6.0))
+                                                .min_size(Vec2::splat(34.0));
+                                                if ui
+                                                    .add(btn)
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    picked_emoji = Some(em.clone());
+                                                }
+                                            }
+                                        });
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Chưa có biểu tượng nào.")
+                                                .size(11.5)
+                                                .color(pal.text_muted),
+                                        );
+                                    }
+
+                                    if !recent_stickers.is_empty() {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("Nhãn dán dùng gần đây")
+                                                .size(11.8)
+                                                .color(pal.text_secondary)
+                                                .strong(),
+                                        );
+                                        ui.add_space(4.0);
+                                        self.render_sticker_items_grid_inline(
+                                            ui,
+                                            &recent_stickers,
+                                            thread_id,
+                                            is_group,
+                                            pal,
+                                        );
+                                    }
+                                });
+                            if let Some(em) = picked_emoji {
+                                self.input_message.push_str(&em);
+                                self.settings.record_recent_emoji(&em);
+                                self.composer_focus_pending = true;
+                            }
+                            if clear_recent {
+                                self.settings.recent_emojis.clear();
+                                self.settings.recent_stickers.clear();
+                                self.settings.save();
+                                self.show_toast("Đã xóa lịch sử icon dùng gần đây");
+                            }
+                        }
+                    }
+                    StickerTab::Emoji => {
+                        let recent_emojis = if self.settings.show_recent_icons {
+                            self.settings.recent_emojis.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        let mut picked_emoji: Option<String> = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("emoji_picker_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if !recent_emojis.is_empty() {
+                                    ui.label(
+                                        RichText::new("Dùng gần đây")
+                                            .size(11.5)
+                                            .color(pal.text_secondary)
+                                            .strong(),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                        for em in recent_emojis.iter().take(16) {
+                                            let btn = egui::Button::new(
+                                                RichText::new(em).size(20.0),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE)
+                                            .rounding(Rounding::same(6.0))
+                                            .min_size(Vec2::splat(34.0));
+                                            if ui
+                                                .add(btn)
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                picked_emoji = Some(em.clone());
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    ui.add_space(4.0);
+                                }
+                                ui.label(
+                                    RichText::new("Biểu tượng cảm xúc")
+                                        .size(11.5)
+                                        .color(pal.text_secondary)
+                                        .strong(),
+                                );
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                    for &em in COMMON_EMOJIS {
+                                        let btn = egui::Button::new(
+                                            RichText::new(em).size(20.0),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(6.0))
+                                        .min_size(Vec2::splat(34.0));
+                                        if ui
+                                            .add(btn)
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            picked_emoji = Some(em.to_string());
+                                        }
+                                    }
+                                });
+                            });
+                        if let Some(em) = picked_emoji {
+                            self.input_message.push_str(&em);
+                            if self.settings.show_recent_icons {
+                                self.settings.record_recent_emoji(&em);
+                            }
+                            self.composer_focus_pending = true;
+                        }
+                    }
                     StickerTab::Store => {
                         let filter_w = (ui.available_width() - 140.0).clamp(130.0, 340.0);
                         ui.horizontal_wrapped(|ui| {
@@ -1403,78 +1612,92 @@ impl ZaloGuiApp {
             .id_salt(("sticker_items_grid", self.sticker_tab_salt()))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for item in items {
-                        let key = format!("stk_{}_{}", item.cate_id, item.sticker_id);
-                        let url = if item.cate_id == 0 && (1..=30).contains(&item.sticker_id) {
-                            format!(
-                                "https://stc-chat.zdn.vn/images/stickers/default/thumb/{}.png",
-                                item.sticker_id
-                            )
-                        } else {
-                            format!(
-                                "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid={}&size=130",
-                                item.sticker_id
-                            )
-                        };
-
-                        self.request_sticker_image(key.clone(), url);
-
-                        let (cell_rect, cell_resp) =
-                            ui.allocate_exact_size(Vec2::new(68.0, 68.0), Sense::click());
-                        if cell_resp.hovered() {
-                            ui.painter().rect_filled(
-                                cell_rect,
-                                Rounding::same(8.0),
-                                pal.bg_hover,
-                            );
-                            ui.painter().rect_stroke(
-                                cell_rect,
-                                Rounding::same(8.0),
-                                Stroke::new(1.0_f32, pal.primary),
-                            );
-                        }
-
-                        if let Some(tex) = self.sticker_textures.get(&key) {
-                            let img_rect = cell_rect.shrink(4.0);
-                            ui.painter().image(
-                                tex.id(),
-                                img_rect,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        } else {
-                            ui.painter().text(
-                                cell_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                truncate_chars(&item.label, 10),
-                                FontId::proportional(10.5),
-                                pal.text_secondary,
-                            );
-                        }
-
-                        if cell_resp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(format!(
-                                "Gửi nhãn dán: {} (ID: {})",
-                                item.label, item.sticker_id
-                            ))
-                            .clicked()
-                        {
-                            self.sticker_picker_open = false;
-                            if let Some(tx) = WORKER_TX.get() {
-                                let _ = tx.send(WorkerCmd::SendSticker {
-                                    to_id: thread_id.to_string(),
-                                    sticker_id: item.sticker_id,
-                                    cate_id: item.cate_id,
-                                    sticker_type: item.sticker_type,
-                                    is_group,
-                                });
-                            }
-                        }
-                    }
-                });
+                self.render_sticker_items_grid_inline(ui, items, thread_id, is_group, pal);
             });
+    }
+
+    pub(super) fn render_sticker_items_grid_inline(
+        &mut self,
+        ui: &mut egui::Ui,
+        items: &[crate::chat::StickerItem],
+        thread_id: &str,
+        is_group: bool,
+        pal: &ThemePalette,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            for item in items {
+                let key = format!("stk_{}_{}", item.cate_id, item.sticker_id);
+                let url = if item.cate_id == 0 && (1..=30).contains(&item.sticker_id) {
+                    format!(
+                        "https://stc-chat.zdn.vn/images/stickers/default/thumb/{}.png",
+                        item.sticker_id
+                    )
+                } else {
+                    format!(
+                        "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid={}&size=130",
+                        item.sticker_id
+                    )
+                };
+
+                self.request_sticker_image(key.clone(), url);
+
+                let (cell_rect, cell_resp) =
+                    ui.allocate_exact_size(Vec2::new(68.0, 68.0), Sense::click());
+                if cell_resp.hovered() {
+                    ui.painter().rect_filled(
+                        cell_rect,
+                        Rounding::same(8.0),
+                        pal.bg_hover,
+                    );
+                    ui.painter().rect_stroke(
+                        cell_rect,
+                        Rounding::same(8.0),
+                        Stroke::new(1.0_f32, pal.primary),
+                    );
+                }
+
+                if let Some(tex) = self.sticker_textures.get(&key) {
+                    let img_rect = cell_rect.shrink(4.0);
+                    ui.painter().image(
+                        tex.id(),
+                        img_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    ui.painter().text(
+                        cell_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        truncate_chars(&item.label, 10),
+                        FontId::proportional(10.5),
+                        pal.text_secondary,
+                    );
+                }
+
+                if cell_resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(format!(
+                        "Gửi nhãn dán: {} (ID: {})",
+                        item.label, item.sticker_id
+                    ))
+                    .clicked()
+                {
+                    self.sticker_picker_open = false;
+                    if self.settings.show_recent_icons {
+                        self.settings.record_recent_sticker(item.clone());
+                    }
+                    if let Some(tx) = WORKER_TX.get() {
+                        let _ = tx.send(WorkerCmd::SendSticker {
+                            to_id: thread_id.to_string(),
+                            sticker_id: item.sticker_id,
+                            cate_id: item.cate_id,
+                            sticker_type: item.sticker_type,
+                            is_group,
+                        });
+                    }
+                }
+            }
+        });
     }
 
     /// Resolve contextual sticker suggestions for the current `self.input_message` (matching Zalo Web App's
@@ -1864,6 +2087,9 @@ impl ZaloGuiApp {
             self.dismissed_sticker_suggest_for.clear();
             self.composer_sticker_selected = None;
             self.composer_focus_pending = true;
+            if self.settings.show_recent_icons {
+                self.settings.record_recent_sticker(chosen.clone());
+            }
             if let Some(tx) = WORKER_TX.get() {
                 let _ = tx.send(WorkerCmd::SendSticker {
                     to_id: thread_id.to_string(),
@@ -1883,6 +2109,8 @@ impl ZaloGuiApp {
             StickerTab::Onion => 2,
             StickerTab::Search => 3,
             StickerTab::Store => 4,
+            StickerTab::Recent => 5,
+            StickerTab::Emoji => 6,
             StickerTab::Pack(cid) => 1000 + cid,
         }
     }

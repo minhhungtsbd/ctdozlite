@@ -7,6 +7,13 @@ use super::*;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ThemePalette {
     pub(super) is_dark: bool,
+    pub(super) is_zalo_pc: bool,
+    pub(super) nav_rail_bg: Color32,
+    pub(super) nav_rail_fg: Color32,
+    pub(super) nav_rail_active_fg: Color32,
+    pub(super) nav_rail_active_bg: Color32,
+    pub(super) nav_rail_hover_bg: Color32,
+    pub(super) bubble_rounding: f32,
     pub(super) bg_app: Color32,
     pub(super) bg_sidebar: Color32,
     pub(super) bg_chat_canvas: Color32,
@@ -61,6 +68,13 @@ impl ThemePalette {
         // Atom One Dark + WCAG 2.1 AA compliant contrast tokens (>= 4.5:1)
         Self {
             is_dark: true,
+            is_zalo_pc: false,
+            nav_rail_bg: Color32::from_rgb(34, 38, 43),
+            nav_rail_fg: Color32::from_rgb(170, 178, 190),
+            nav_rail_active_fg: Color32::from_rgb(96, 165, 250),
+            nav_rail_active_bg: Color32::from_rgb(37, 99, 235).linear_multiply(0.18),
+            nav_rail_hover_bg: Color32::from_rgb(46, 51, 58),
+            bubble_rounding: 12.0,
             bg_app: Color32::from_rgb(34, 38, 43),          // #22262B
             bg_sidebar: Color32::from_rgb(34, 38, 43),      // #22262B
             bg_chat_canvas: Color32::from_rgb(29, 32, 37),  // #1D2025
@@ -97,6 +111,13 @@ impl ThemePalette {
         // Zalo PC Light + layered surface depth + WCAG 2.1 AA contrast (>= 4.5:1)
         Self {
             is_dark: false,
+            is_zalo_pc: false,
+            nav_rail_bg: Color32::from_rgb(248, 250, 252),
+            nav_rail_fg: Color32::from_rgb(71, 85, 105),
+            nav_rail_active_fg: Color32::from_rgb(0, 85, 212),
+            nav_rail_active_bg: Color32::from_rgb(0, 104, 255).linear_multiply(0.18),
+            nav_rail_hover_bg: Color32::from_rgb(237, 242, 247),
+            bubble_rounding: 12.0,
             bg_app: Color32::from_rgb(248, 250, 252),         // #F8FAFC
             bg_sidebar: Color32::from_rgb(248, 250, 252),     // #F8FAFC
             bg_chat_canvas: Color32::from_rgb(235, 240, 247), // #EBF0F7
@@ -126,6 +147,56 @@ impl ThemePalette {
             bubble_in_border: Color32::from_rgb(216, 224, 236), // #D8E0EC
             bubble_in_text: Color32::from_rgb(15, 23, 42),    // #0F172A
             bubble_in_meta: Color32::from_rgb(92, 100, 112),  // #5C6470 (5.98:1)
+        }
+    }
+
+    /// Classic official Zalo PC Light palette: signature `#0091FF` left rail, pure white sidebar,
+    /// soft blue-gray chat canvas `#E2E9F1`, `#E5EFFF` outgoing bubbles, and crisp 8px corners.
+    pub(super) fn zalo_pc_light() -> Self {
+        Self {
+            is_zalo_pc: true,
+            nav_rail_bg: Color32::from_rgb(0, 145, 255),      // #0091FF classic Zalo PC rail
+            nav_rail_fg: Color32::from_rgba_unmultiplied(255, 255, 255, 215),
+            nav_rail_active_fg: Color32::WHITE,
+            nav_rail_active_bg: Color32::from_rgb(0, 110, 220),
+            nav_rail_hover_bg: Color32::from_rgb(0, 128, 235),
+            bubble_rounding: 8.0,
+            bg_app: Color32::WHITE,
+            bg_sidebar: Color32::WHITE,
+            bg_chat_canvas: Color32::from_rgb(226, 233, 241), // #E2E9F1
+            bg_elevated: Color32::WHITE,
+            bg_hover: Color32::from_rgb(243, 245, 246),       // #F3F5F6
+            bg_selected: Color32::from_rgb(229, 239, 255),    // #E5EFFF
+            bg_input: Color32::WHITE,
+            bg_input_track: Color32::from_rgb(234, 237, 240),
+            border: Color32::from_rgb(214, 219, 224),         // #D6DBE0
+            primary: Color32::from_rgb(0, 104, 255),          // #0068FF
+            primary_hover: Color32::from_rgb(0, 85, 212),
+            bubble_out_bg: Color32::from_rgb(229, 239, 255),  // #E5EFFF
+            bubble_in_bg: Color32::WHITE,
+            bubble_in_border: Color32::from_rgb(218, 224, 232),
+            ..Self::light()
+        }
+    }
+
+    /// Classic official Zalo PC Dark palette: deep Zalo navy rail, crisp contrast, 8px corners.
+    pub(super) fn zalo_pc_dark() -> Self {
+        Self {
+            is_zalo_pc: true,
+            nav_rail_bg: Color32::from_rgb(22, 42, 68),       // #162A44 Zalo dark blue rail
+            nav_rail_fg: Color32::from_rgb(186, 206, 230),
+            nav_rail_active_fg: Color32::WHITE,
+            nav_rail_active_bg: Color32::from_rgb(0, 104, 255),
+            nav_rail_hover_bg: Color32::from_rgb(30, 56, 90),
+            bubble_rounding: 8.0,
+            bg_app: Color32::from_rgb(30, 34, 40),
+            bg_sidebar: Color32::from_rgb(30, 34, 40),
+            bg_chat_canvas: Color32::from_rgb(22, 25, 30),
+            bg_elevated: Color32::from_rgb(38, 43, 50),
+            bg_selected: Color32::from_rgb(26, 56, 96),
+            bubble_out_bg: Color32::from_rgb(26, 61, 110),    // #1A3D6E
+            bubble_in_bg: Color32::from_rgb(38, 43, 50),
+            ..Self::dark()
         }
     }
 
@@ -204,12 +275,14 @@ impl ThemePalette {
         ctx.set_style(style);
     }
 
-    /// Load either the built-in dark/light palette or apply custom overrides from `theme.json` (#7).
-    pub(super) fn load_with_custom_override(dark_mode: bool) -> Self {
-        let mut base = if dark_mode {
-            Self::dark()
-        } else {
-            Self::light()
+    /// Load either the built-in dark/light palette or the classic Zalo PC palette, then apply
+    /// any custom overrides from `theme.json` (#7).
+    pub(super) fn load_with_style(dark_mode: bool, zalo_pc: bool) -> Self {
+        let mut base = match (dark_mode, zalo_pc) {
+            (true, true) => Self::zalo_pc_dark(),
+            (false, true) => Self::zalo_pc_light(),
+            (true, false) => Self::dark(),
+            (false, false) => Self::light(),
         };
         if let Ok(raw) = std::fs::read_to_string("theme.json") {
             base.apply_json_overrides(&raw);
