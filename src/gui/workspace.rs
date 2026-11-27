@@ -1520,6 +1520,8 @@ impl ZaloGuiApp {
                     SetMute(String, bool, Option<i64>, String),
                     ToggleHide(String, bool, bool),
                     OpenSchedule(usize),
+                    TgSyncBackfillOne(String),
+                    TgSyncToggleExclude(String, String),
                     DeleteConv(usize, String, String, bool, String),
                     LeaveGroup(usize, String, String),
                     ReportConv(String),
@@ -2153,6 +2155,56 @@ impl ZaloGuiApp {
 
                                 ui.separator();
 
+                                // Telegram Sync quick actions per conversation
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Đồng bộ lịch sử lên Telegram")
+                                                .size(13.5)
+                                                .color(pal.text_primary),
+                                        )
+                                        .frame(false)
+                                        .min_size(Vec2::new(195.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    pending_ctx_action =
+                                        Some(ThreadCtxAction::TgSyncBackfillOne(tid_cl.clone()));
+                                    ui.close_menu();
+                                }
+                                let tg_excluded_now =
+                                    self.settings.tg_sync.is_excluded(&tid_cl);
+                                let tg_excl_label = if tg_excluded_now {
+                                    "Bật lại đồng bộ Telegram"
+                                } else {
+                                    "Loại trừ đồng bộ Telegram"
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(tg_excl_label)
+                                                .size(13.5)
+                                                .color(if tg_excluded_now {
+                                                    pal.primary_hover
+                                                } else {
+                                                    pal.text_secondary
+                                                }),
+                                        )
+                                        .frame(false)
+                                        .min_size(Vec2::new(195.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    pending_ctx_action =
+                                        Some(ThreadCtxAction::TgSyncToggleExclude(
+                                            tid_cl.clone(),
+                                            tname_cl.clone(),
+                                        ));
+                                    ui.close_menu();
+                                }
+
+                                ui.separator();
+
                                 // 4. Tắt thông báo > (hoặc Bật lại thông báo)
                                 if is_muted {
                                     if ui
@@ -2586,6 +2638,28 @@ impl ZaloGuiApp {
                                     is_group,
                                     unread,
                                 });
+                            }
+                        }
+                        ThreadCtxAction::TgSyncBackfillOne(tid) => {
+                            let limit = self.tg_backfill_limit;
+                            self.trigger_tg_backfill(Some(vec![tid]), limit);
+                        }
+                        ThreadCtxAction::TgSyncToggleExclude(tid, tname) => {
+                            if self.settings.tg_sync.excluded_threads.remove(&tid) {
+                                self.show_toast(format!(
+                                    "✅ Đã bật lại đồng bộ Telegram cho \"{tname}\""
+                                ));
+                            } else {
+                                self.settings.tg_sync.excluded_threads.insert(tid);
+                                self.show_toast(format!(
+                                    "🚫 Đã loại trừ \"{tname}\" khỏi đồng bộ Telegram"
+                                ));
+                            }
+                            self.settings.save();
+                            if let Some(tx) = WORKER_TX.get() {
+                                let _ = tx.send(WorkerCmd::TgSyncUpdateConfig(
+                                    self.settings.tg_sync.clone(),
+                                ));
                             }
                         }
                         ThreadCtxAction::SetMute(tid, is_group, dur_opt, toast_txt) => {

@@ -661,6 +661,34 @@ pub enum WorkerCmd {
     SwitchAccount {
         target_uin: String,
     },
+    /// Apply updated Telegram 2-way sync config (starts, restarts, or stops background polling).
+    TgSyncUpdateConfig(crate::tg_bridge::TgSyncConfig),
+    /// Test Telegram bot token, forum supergroup status, and admin topic rights.
+    TgSyncTestConnection {
+        bot_token: String,
+        group_id: String,
+    },
+    /// Forward newly arrived or sent Zalo messages to the mapped Telegram Forum Topic.
+    TgSyncForwardMessages {
+        thread_id: String,
+        thread_name: String,
+        is_group: bool,
+        is_muted: bool,
+        messages: Vec<ChatMessage>,
+    },
+    /// Backfill stored historical messages and media to Telegram with rate-limit pacing.
+    TgSyncBackfill {
+        /// `Some(vec![tid])` for specific conversation(s); `None` for all non-excluded threads.
+        thread_ids: Option<Vec<String>>,
+        /// Max messages per thread (`0` = all stored messages).
+        max_messages_per_thread: usize,
+        /// Snapshot of current UI threads (names, `is_group`, muted flags) for topic labels.
+        thread_meta: Vec<(String, String, bool, bool)>,
+    },
+    /// Cancel an active Telegram history backfill cleanly.
+    TgSyncCancelBackfill,
+    /// Refresh Telegram topic/message sync counters from SQLite off the UI thread.
+    TgSyncRefreshStats,
 }
 
 pub(super) static WORKER_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<WorkerCmd>> =
@@ -1577,6 +1605,113 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 let mut current_qr_task: Option<tokio::task::JoinHandle<()>> = None;
                 let mut current_password_task: Option<tokio::task::JoinHandle<()>> = None;
 
+                // Telegram 2-way sync & history backfill worker state (owned solely by worker).
+                let tg_sync_cfg = std::sync::Arc::new(tokio::sync::RwLock::new(
+                    crate::tg_bridge::TgSyncConfig::default(),
+                ));
+                let tg_topic_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                let mut tg_poll_task: Option<tokio::task::JoinHandle<()>> = None;
+                let mut tg_backfill_task: Option<tokio::task::JoinHandle<()>> = None;
+                let tg_backfill_cancel =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let (tg_fwd_tx, mut tg_fwd_rx) = tokio::sync::mpsc::unbounded_channel::<(
+                    String,
+                    String,
+                    bool,
+                    bool,
+                    Vec<ChatMessage>,
+                )>();
+                {
+                    let cfg_r = tg_sync_cfg.clone();
+                    let tlock = tg_topic_lock.clone();
+                    let gui_tx_tg = gui_tx.clone();
+                    let ctx_tg = egui_ctx.clone();
+                    tokio::spawn(async move {
+                        let http = reqwest::Client::builder()
+                            .connect_timeout(Duration::from_secs(15))
+                            .timeout(Duration::from_secs(120))
+                            .build()
+                            .unwrap_or_default();
+                        while let Some((tid, tname, is_group, is_muted, msgs)) =
+                            tg_fwd_rx.recv().await
+                        {
+                            let cfg = cfg_r.read().await.clone();
+                            if !cfg.enabled || !cfg.has_credentials() || cfg.is_excluded(&tid) {
+                                continue;
+                            }
+                            let cur_uin = crate::account_manager::active_uin();
+                            if cur_uin.is_empty() {
+                                continue;
+                            }
+                            let db_path = crate::store::db_path_for_account(&cur_uin);
+                            let Ok(tg) = crate::tg_bridge::TgClient::new(&cfg.bot_token) else {
+                                continue;
+                            };
+                            match crate::tg_bridge::sync_thread_messages_to_tg(
+                                &tg,
+                                &http,
+                                &cfg,
+                                &db_path,
+                                &tid,
+                                &tname,
+                                is_group,
+                                is_muted,
+                                &msgs,
+                                Duration::from_millis(350),
+                                &tlock,
+                                None,
+                                |_| {},
+                            )
+                            .await
+                            {
+                                Ok(sent) if sent > 0 => {
+                                    let db_p = db_path.clone();
+                                    let (topics, total_msgs) =
+                                        tokio::task::spawn_blocking(move || {
+                                            crate::store::MessageStore::open(&db_p)
+                                                .ok()
+                                                .map(|st| {
+                                                    (st.tg_topic_list().len(), st.tg_msg_count())
+                                                })
+                                                .unwrap_or((0, 0))
+                                        })
+                                        .await
+                                        .unwrap_or((0, 0));
+                                    let _ = gui_tx_tg.send(GuiEvent::TgSyncStatus {
+                                        running: cfg.enabled && cfg.has_credentials(),
+                                        mapped_topics: topics,
+                                        synced_messages: total_msgs,
+                                        last_error: None,
+                                    });
+                                    ctx_tg.request_repaint();
+                                }
+                                Err(e) => {
+                                    let db_p = db_path.clone();
+                                    let (topics, total_msgs) =
+                                        tokio::task::spawn_blocking(move || {
+                                            crate::store::MessageStore::open(&db_p)
+                                                .ok()
+                                                .map(|st| {
+                                                    (st.tg_topic_list().len(), st.tg_msg_count())
+                                                })
+                                                .unwrap_or((0, 0))
+                                        })
+                                        .await
+                                        .unwrap_or((0, 0));
+                                    let _ = gui_tx_tg.send(GuiEvent::TgSyncStatus {
+                                        running: cfg.enabled && cfg.has_credentials(),
+                                        mapped_topics: topics,
+                                        synced_messages: total_msgs,
+                                        last_error: Some(e.to_string()),
+                                    });
+                                    ctx_tg.request_repaint();
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+
                 let media_decode_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(
                     crate::media_resources::ACTIVE_JOBS,
                 ));
@@ -1636,6 +1771,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             if let Some(task) = current_password_task.take() {
                                 task.abort();
                             }
+                            if let Some(task) = tg_poll_task.take() {
+                                task.abort();
+                            }
+                            if let Some(task) = tg_backfill_task.take() {
+                                tg_backfill_cancel
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                                task.abort();
+                            }
                             if let Ok(mut kt) = KNOWN_THREADS.lock() {
                                 kt.clear();
                             }
@@ -1666,6 +1809,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 task.abort();
                             }
                             if let Some(task) = current_password_task.take() {
+                                task.abort();
+                            }
+                            if let Some(task) = tg_poll_task.take() {
+                                task.abort();
+                            }
+                            if let Some(task) = tg_backfill_task.take() {
+                                tg_backfill_cancel
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
                                 task.abort();
                             }
                             let cur_uin = {
@@ -4532,6 +4683,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             if let Some(task) = current_password_task.take() {
                                 task.abort();
                             }
+                            if let Some(task) = tg_poll_task.take() {
+                                task.abort();
+                            }
+                            if let Some(task) = tg_backfill_task.take() {
+                                tg_backfill_cancel
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                                task.abort();
+                            }
                             current_password_task = Some(tokio::spawn(async move {
                                 let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
                                     "Đang xác thực tài khoản…".into(),
@@ -5145,6 +5304,433 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
                                 let _ = crate::chat::send_seen_v2(&s, &thread_id, is_group, &last_msg_id).await;
+                            });
+                        }
+                        WorkerCmd::TgSyncUpdateConfig(new_cfg) => {
+                            {
+                                let mut w = tg_sync_cfg.write().await;
+                                *w = new_cfg.clone();
+                            }
+                            if let Some(old_poll) = tg_poll_task.take() {
+                                old_poll.abort();
+                            }
+                            let cur_uin = crate::account_manager::active_uin();
+                            let db_path = crate::store::db_path_for_account(&cur_uin);
+                            let (topics, synced) = if !cur_uin.is_empty() {
+                                let db_p = db_path.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    crate::store::MessageStore::open(&db_p)
+                                        .ok()
+                                        .map(|st| (st.tg_topic_list().len(), st.tg_msg_count()))
+                                        .unwrap_or((0, 0))
+                                })
+                                .await
+                                .unwrap_or((0, 0))
+                            } else {
+                                (0, 0)
+                            };
+                            let running = new_cfg.enabled && new_cfg.has_credentials();
+                            let _ = gui_tx.send(GuiEvent::TgSyncStatus {
+                                running,
+                                mapped_topics: topics,
+                                synced_messages: synced,
+                                last_error: None,
+                            });
+                            egui_ctx.request_repaint();
+
+                            if running && new_cfg.two_way {
+                                let cfg_r = tg_sync_cfg.clone();
+                                let sess_c = session.clone();
+                                let gui_tx_p = gui_tx.clone();
+                                let ctx_p = egui_ctx.clone();
+                                tg_poll_task = Some(tokio::spawn(async move {
+                                    let data_dir = std::env::current_dir()
+                                        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                                    let mut tg_offset: i64 = 0;
+                                    let mut loaded_uin = String::new();
+                                    loop {
+                                        let cfg = cfg_r.read().await.clone();
+                                        if !cfg.enabled || !cfg.has_credentials() || !cfg.two_way {
+                                            break;
+                                        }
+                                        let uin = crate::account_manager::active_uin();
+                                        if uin.is_empty() {
+                                            tokio::time::sleep(Duration::from_secs(3)).await;
+                                            continue;
+                                        }
+                                        let db_p = crate::store::db_path_for_account(&uin);
+                                        if loaded_uin != uin {
+                                            loaded_uin = uin.clone();
+                                            let db_load = db_p.clone();
+                                            tg_offset = tokio::task::spawn_blocking(move || {
+                                                crate::store::MessageStore::open(&db_load)
+                                                    .ok()
+                                                    .and_then(|st| {
+                                                        st.thread_kv_get("__bridge", "tg_offset")
+                                                    })
+                                                    .and_then(|v| v.parse::<i64>().ok())
+                                                    .unwrap_or(0)
+                                            })
+                                            .await
+                                            .unwrap_or(0);
+                                        }
+                                        let Ok(tg) = crate::tg_bridge::TgClient::new(&cfg.bot_token)
+                                        else {
+                                            tokio::time::sleep(Duration::from_secs(5)).await;
+                                            continue;
+                                        };
+                                        match tg.get_updates(tg_offset, 25).await {
+                                            Ok(updates) if !updates.is_empty() => {
+                                                let (next_off, notices) =
+                                                    crate::tg_bridge::process_telegram_updates(
+                                                        &tg,
+                                                        &cfg,
+                                                        &sess_c,
+                                                        &db_p,
+                                                        &data_dir,
+                                                        updates,
+                                                        tg_offset,
+                                                    )
+                                                    .await;
+                                                tg_offset = next_off;
+                                                for n in notices {
+                                                    let _ = gui_tx_p
+                                                        .send(GuiEvent::StatusUpdate(n));
+                                                }
+                                                ctx_p.request_repaint();
+                                            }
+                                            Ok(_) => {}
+                                            Err(e) => {
+                                                let wait = crate::tg_bridge::parse_retry_after(
+                                                    &e.to_string(),
+                                                )
+                                                .map(|s| Duration::from_secs(s.min(60) + 1))
+                                                .unwrap_or(Duration::from_secs(5));
+                                                tokio::time::sleep(wait).await;
+                                            }
+                                        }
+                                    }
+                                }));
+                            }
+                        }
+                        WorkerCmd::TgSyncTestConnection {
+                            bot_token,
+                            group_id,
+                        } => {
+                            let gui_tx_t = gui_tx.clone();
+                            let ctx_t = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let res = async {
+                                    let tg = crate::tg_bridge::TgClient::new(&bot_token)?;
+                                    let r = tg.verify_connection(&group_id).await?;
+                                    if !r.is_forum {
+                                        anyhow::bail!(
+                                            "Bot @{} đã vào nhóm \"{}\", nhưng nhóm CHƯA bật Topics (Forum). Hãy mở Cài đặt nhóm Telegram → bật Topics.",
+                                            r.bot_username,
+                                            r.group_title
+                                        );
+                                    }
+                                    if !r.can_manage_topics {
+                                        anyhow::bail!(
+                                            "Bot @{} đã vào nhóm Forum \"{}\", nhưng CHƯA có quyền Admin \"Manage Topics\". Hãy cấp quyền quản trị chủ đề cho bot.",
+                                            r.bot_username,
+                                            r.group_title
+                                        );
+                                    }
+                                    Ok::<String, anyhow::Error>(format!(
+                                        "✅ Kết nối thành công! Bot @{} đã sẵn sàng quản lý Topic trong nhóm \"{}\".",
+                                        r.bot_username, r.group_title
+                                    ))
+                                }
+                                .await
+                                .map_err(|e| e.to_string());
+                                let _ = gui_tx_t.send(GuiEvent::TgSyncTestResult(res));
+                                ctx_t.request_repaint();
+                            });
+                        }
+                        WorkerCmd::TgSyncForwardMessages {
+                            thread_id,
+                            thread_name,
+                            is_group,
+                            is_muted,
+                            messages,
+                        } => {
+                            let _ =
+                                tg_fwd_tx.send((thread_id, thread_name, is_group, is_muted, messages));
+                        }
+                        WorkerCmd::TgSyncBackfill {
+                            thread_ids,
+                            max_messages_per_thread,
+                            thread_meta,
+                        } => {
+                            if let Some(old_bf) = tg_backfill_task.take() {
+                                tg_backfill_cancel
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                                old_bf.abort();
+                            }
+                            tg_backfill_cancel
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                            let cancel = tg_backfill_cancel.clone();
+                            let cfg_r = tg_sync_cfg.clone();
+                            let tlock = tg_topic_lock.clone();
+                            let gui_tx_bf = gui_tx.clone();
+                            let ctx_bf = egui_ctx.clone();
+
+                            tg_backfill_task = Some(tokio::spawn(async move {
+                                let cfg = cfg_r.read().await.clone();
+                                if !cfg.has_credentials() {
+                                    let _ = gui_tx_bf.send(GuiEvent::TgSyncProgress(
+                                        crate::tg_bridge::TgBackfillProgress {
+                                            active: false,
+                                            current_thread: String::new(),
+                                            done_msgs: 0,
+                                            total_msgs: 0,
+                                            done_threads: 0,
+                                            total_threads: 0,
+                                            summary: Some(
+                                                "⚠️ Vui lòng nhập Bot Token và Supergroup ID rồi bấm Lưu trước khi đồng bộ lịch sử."
+                                                    .into(),
+                                            ),
+                                        },
+                                    ));
+                                    ctx_bf.request_repaint();
+                                    return;
+                                }
+                                let uin = crate::account_manager::active_uin();
+                                if uin.is_empty() {
+                                    return;
+                                }
+                                let db_path = crate::store::db_path_for_account(&uin);
+                                let tg = match crate::tg_bridge::TgClient::new(&cfg.bot_token) {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        let _ = gui_tx_bf.send(GuiEvent::TgSyncProgress(
+                                            crate::tg_bridge::TgBackfillProgress {
+                                                active: false,
+                                                current_thread: String::new(),
+                                                done_msgs: 0,
+                                                total_msgs: 0,
+                                                done_threads: 0,
+                                                total_threads: 0,
+                                                summary: Some(format!("⚠️ {e}")),
+                                            },
+                                        ));
+                                        ctx_bf.request_repaint();
+                                        return;
+                                    }
+                                };
+                                let http = reqwest::Client::builder()
+                                    .connect_timeout(Duration::from_secs(15))
+                                    .timeout(Duration::from_secs(120))
+                                    .build()
+                                    .unwrap_or_default();
+
+                                let filter_set: Option<std::collections::HashSet<String>> =
+                                    thread_ids.map(|v| v.into_iter().collect());
+                                let mute_map: std::collections::HashMap<String, bool> = thread_meta
+                                    .iter()
+                                    .map(|(id, _, _, muted)| (id.clone(), *muted))
+                                    .collect();
+                                let meta_map: std::collections::HashMap<String, (String, bool)> =
+                                    thread_meta
+                                        .into_iter()
+                                        .map(|(id, name, grp, _)| (id, (name, grp)))
+                                        .collect();
+
+                                // Hydrate historical messages from SQLite off the async reactor.
+                                let db_load = db_path.clone();
+                                let excluded_c = cfg.excluded_threads.clone();
+                                let limit = if max_messages_per_thread == 0 {
+                                    10_000
+                                } else {
+                                    max_messages_per_thread
+                                };
+                                let targets: Vec<(String, String, bool, Vec<ChatMessage>)> =
+                                    tokio::task::spawn_blocking(move || {
+                                        let mut threads_vec: Vec<Thread> = Vec::new();
+                                        if let Ok(st) = crate::store::MessageStore::open(&db_load) {
+                                            let _ = st.hydrate_threads(&mut threads_vec, limit);
+                                        }
+                                        let mut out = Vec::new();
+                                        for mut t in threads_vec {
+                                            if excluded_c.contains(&t.id) {
+                                                continue;
+                                            }
+                                            if let Some(ref fs) = filter_set {
+                                                if !fs.contains(&t.id) {
+                                                    continue;
+                                                }
+                                            }
+                                            if t.messages.is_empty() {
+                                                continue;
+                                            }
+                                            t.messages.sort_by_key(|m| m.ts);
+                                            let (name, is_grp) = meta_map
+                                                .get(&t.id)
+                                                .cloned()
+                                                .unwrap_or((t.name, t.is_group));
+                                            out.push((t.id, name, is_grp, t.messages));
+                                        }
+                                        out
+                                    })
+                                    .await
+                                    .unwrap_or_default();
+
+                                let total_threads = targets.len();
+                                let total_msgs: usize =
+                                    targets.iter().map(|(_, _, _, ms)| ms.len()).sum();
+                                if total_threads == 0 || total_msgs == 0 {
+                                    let _ = gui_tx_bf.send(GuiEvent::TgSyncProgress(
+                                        crate::tg_bridge::TgBackfillProgress {
+                                            active: false,
+                                            current_thread: String::new(),
+                                            done_msgs: 0,
+                                            total_msgs: 0,
+                                            done_threads: 0,
+                                            total_threads: 0,
+                                            summary: Some(
+                                                "ℹ️ Không có tin nhắn lịch sử nào cần đồng bộ (hoặc hội thoại đang bị loại trừ)."
+                                                    .into(),
+                                            ),
+                                        },
+                                    ));
+                                    ctx_bf.request_repaint();
+                                    return;
+                                }
+
+                                let pace = Duration::from_millis(cfg.normalized_backfill_delay_ms());
+                                let mut done_msgs = 0usize;
+                                let mut sent_new = 0usize;
+                                let mut done_threads = 0usize;
+
+                                for (tid, tname, is_grp, msgs) in targets {
+                                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let _ = gui_tx_bf.send(GuiEvent::TgSyncProgress(
+                                        crate::tg_bridge::TgBackfillProgress {
+                                            active: true,
+                                            current_thread: tname.clone(),
+                                            done_msgs,
+                                            total_msgs,
+                                            done_threads,
+                                            total_threads,
+                                            summary: None,
+                                        },
+                                    ));
+                                    ctx_bf.request_repaint();
+
+                                    let is_muted = mute_map.get(&tid).copied().unwrap_or(false);
+                                    let msg_len = msgs.len();
+                                    let base_done = done_msgs;
+                                    let mut thread_prog = 0usize;
+                                    let res = crate::tg_bridge::sync_thread_messages_to_tg(
+                                        &tg,
+                                        &http,
+                                        &cfg,
+                                        &db_path,
+                                        &tid,
+                                        &tname,
+                                        is_grp,
+                                        is_muted,
+                                        &msgs,
+                                        pace,
+                                        &tlock,
+                                        Some(&cancel),
+                                        |step| {
+                                            thread_prog += step;
+                                            let _ = gui_tx_bf.send(GuiEvent::TgSyncProgress(
+                                                crate::tg_bridge::TgBackfillProgress {
+                                                    active: true,
+                                                    current_thread: tname.clone(),
+                                                    done_msgs: base_done + thread_prog,
+                                                    total_msgs,
+                                                    done_threads,
+                                                    total_threads,
+                                                    summary: None,
+                                                },
+                                            ));
+                                            ctx_bf.request_repaint();
+                                        },
+                                    )
+                                    .await;
+                                    if let Ok(n) = res {
+                                        sent_new += n;
+                                    }
+                                    done_msgs = base_done + msg_len;
+                                    done_threads += 1;
+                                }
+
+                                let was_cancelled =
+                                    cancel.load(std::sync::atomic::Ordering::Relaxed);
+                                let db_stats = db_path.clone();
+                                let (topics, total_synced) =
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::store::MessageStore::open(&db_stats)
+                                            .ok()
+                                            .map(|st| (st.tg_topic_list().len(), st.tg_msg_count()))
+                                            .unwrap_or((0, 0))
+                                    })
+                                    .await
+                                    .unwrap_or((0, 0));
+                                let _ = gui_tx_bf.send(GuiEvent::TgSyncStatus {
+                                    running: cfg.enabled && cfg.has_credentials(),
+                                    mapped_topics: topics,
+                                    synced_messages: total_synced,
+                                    last_error: None,
+                                });
+                                let summary = if was_cancelled {
+                                    format!(
+                                        "⏹ Đã dừng đồng bộ lịch sử (đã đẩy mới {sent_new} tin qua {done_threads}/{total_threads} hội thoại)."
+                                    )
+                                } else {
+                                    format!(
+                                        "✅ Hoàn tất đồng bộ lịch sử! Đã đẩy mới {sent_new} tin nhắn/ảnh ({done_threads} hội thoại, bỏ qua tin đã đồng bộ trước đó)."
+                                    )
+                                };
+                                let _ = gui_tx_bf.send(GuiEvent::TgSyncProgress(
+                                    crate::tg_bridge::TgBackfillProgress {
+                                        active: false,
+                                        current_thread: String::new(),
+                                        done_msgs,
+                                        total_msgs,
+                                        done_threads,
+                                        total_threads,
+                                        summary: Some(summary),
+                                    },
+                                ));
+                                ctx_bf.request_repaint();
+                            }));
+                        }
+                        WorkerCmd::TgSyncCancelBackfill => {
+                            tg_backfill_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        WorkerCmd::TgSyncRefreshStats => {
+                            let cfg = tg_sync_cfg.read().await.clone();
+                            let uin = crate::account_manager::active_uin();
+                            let gui_tx_s = gui_tx.clone();
+                            let ctx_s = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let (topics, synced) = if !uin.is_empty() {
+                                    let db_p = crate::store::db_path_for_account(&uin);
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::store::MessageStore::open(&db_p)
+                                            .ok()
+                                            .map(|st| (st.tg_topic_list().len(), st.tg_msg_count()))
+                                            .unwrap_or((0, 0))
+                                    })
+                                    .await
+                                    .unwrap_or((0, 0))
+                                } else {
+                                    (0, 0)
+                                };
+                                let _ = gui_tx_s.send(GuiEvent::TgSyncStatus {
+                                    running: cfg.enabled && cfg.has_credentials(),
+                                    mapped_topics: topics,
+                                    synced_messages: synced,
+                                    last_error: None,
+                                });
+                                ctx_s.request_repaint();
                             });
                         }
                     }

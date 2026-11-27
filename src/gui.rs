@@ -1013,6 +1013,17 @@ pub enum GuiEvent {
         is_group: bool,
         logs: Vec<crate::thread_script::ScriptLog>,
     },
+    /// Diagnostic result for Telegram Bot + Forum Supergroup connection test.
+    TgSyncTestResult(Result<String, String>),
+    /// Snapshot of Telegram background sync status and SQLite mapping counters.
+    TgSyncStatus {
+        running: bool,
+        mapped_topics: usize,
+        synced_messages: usize,
+        last_error: Option<String>,
+    },
+    /// Live progress or completion report for Telegram history backfill.
+    TgSyncProgress(crate::tg_bridge::TgBackfillProgress),
 }
 
 /// Summary shown when phone sync ends. `phone_error` explains why the phone step
@@ -1162,6 +1173,7 @@ enum SettingsTab {
     Account,
     Privacy,
     Sync,
+    Telegram,
     Appearance,
     Notifications,
     Messages,
@@ -1324,6 +1336,9 @@ pub(crate) struct AppSettings {
     llm_api_key: String,
     #[serde(default)]
     llm_model: String,
+    /// Telegram 2-way Forum Topic sync and history backfill configuration.
+    #[serde(default)]
+    pub(crate) tg_sync: crate::tg_bridge::TgSyncConfig,
     info_drawer_open: bool,
 }
 
@@ -1406,6 +1421,7 @@ impl Default for AppSettings {
             llm_base_url: String::new(),
             llm_api_key: String::new(),
             llm_model: String::new(),
+            tg_sync: crate::tg_bridge::TgSyncConfig::default(),
             info_drawer_open: false,
         }
     }
@@ -1620,6 +1636,19 @@ pub struct ZaloGuiApp {
     /// LLM connection test result (transient, not persisted).
     llm_test_result: Option<String>,
     llm_test_pending: bool,
+    // Telegram 2-way sync & backfill transient UI state
+    pub(crate) tg_test_pending: bool,
+    pub(crate) tg_test_result: Option<Result<String, String>>,
+    pub(crate) tg_show_token: bool,
+    pub(crate) tg_owner_input: String,
+    pub(crate) tg_exclude_search: String,
+    /// Max messages per thread for backfill (`0` = all stored messages).
+    pub(crate) tg_backfill_limit: usize,
+    pub(crate) tg_status_running: bool,
+    pub(crate) tg_mapped_topics: usize,
+    pub(crate) tg_synced_messages: usize,
+    pub(crate) tg_last_error: Option<String>,
+    pub(crate) tg_backfill_progress: Option<crate::tg_bridge::TgBackfillProgress>,
     profile_menu_open: bool,
     /// "Xoá dữ liệu tin nhắn cục bộ" is pending confirmation (#21).
     wipe_confirm_open: bool,
@@ -2023,6 +2052,21 @@ impl ZaloGuiApp {
             thread_list_cache: None,
             llm_test_result: None,
             llm_test_pending: false,
+            tg_test_pending: false,
+            tg_test_result: None,
+            tg_show_token: false,
+            tg_owner_input: if loaded_settings.tg_sync.owner_id > 0 {
+                loaded_settings.tg_sync.owner_id.to_string()
+            } else {
+                String::new()
+            },
+            tg_exclude_search: String::new(),
+            tg_backfill_limit: 200,
+            tg_status_running: false,
+            tg_mapped_topics: 0,
+            tg_synced_messages: 0,
+            tg_last_error: None,
+            tg_backfill_progress: None,
             profile_menu_open: false,
             wipe_confirm_open: false,
             logout_confirm_open: false,
@@ -2241,12 +2285,83 @@ impl ZaloGuiApp {
         if let Some(wtx) = WORKER_TX.get() {
             if is_logged_in {
                 let _ = wtx.send(WorkerCmd::RefreshThreads);
+                let _ = wtx.send(WorkerCmd::TgSyncUpdateConfig(app.settings.tg_sync.clone()));
             } else {
                 let _ = wtx.send(WorkerCmd::RequestQr);
             }
             let _ = wtx.send(WorkerCmd::CheckForUpdates { silent: true });
         }
         app
+    }
+
+    fn is_thread_muted(&self, thread_id: &str) -> bool {
+        let now = crate::login::unix_now();
+        self.settings
+            .muted_threads
+            .get(thread_id)
+            .is_some_and(|&until| until == -1 || until > now)
+    }
+
+    /// Forward newly observed Zalo messages to the background Telegram sync worker if enabled.
+    pub(crate) fn forward_to_tg_if_enabled(
+        &self,
+        thread_id: &str,
+        thread_name: &str,
+        is_group: bool,
+        messages: Vec<ChatMessage>,
+    ) {
+        if !self.settings.tg_sync.enabled
+            || !self.settings.tg_sync.has_credentials()
+            || self.settings.tg_sync.is_excluded(thread_id)
+            || messages.is_empty()
+        {
+            return;
+        }
+        let is_muted = self.is_thread_muted(thread_id);
+        if let Some(wtx) = WORKER_TX.get() {
+            let _ = wtx.send(WorkerCmd::TgSyncForwardMessages {
+                thread_id: thread_id.to_string(),
+                thread_name: thread_name.to_string(),
+                is_group,
+                is_muted,
+                messages,
+            });
+        }
+    }
+
+    /// Trigger a rate-limited historical backfill from SQLite to Telegram for one or all threads.
+    pub(crate) fn trigger_tg_backfill(&mut self, thread_ids: Option<Vec<String>>, limit: usize) {
+        if !self.settings.tg_sync.has_credentials() {
+            self.show_toast("⚠️ Vui lòng nhập Bot Token và Supergroup ID trong Cài đặt → Đồng bộ Telegram trước.");
+            return;
+        }
+        if let Some(ref ids) = thread_ids {
+            if ids.len() == 1 && self.settings.tg_sync.is_excluded(&ids[0]) {
+                self.show_toast("ℹ️ Hội thoại này đang nằm trong danh sách loại trừ đồng bộ Telegram.");
+                return;
+            }
+        }
+        let meta: Vec<(String, String, bool, bool)> = self
+            .threads
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    t.name.clone(),
+                    t.is_group,
+                    self.is_thread_muted(&t.id),
+                )
+            })
+            .collect();
+        if let Some(wtx) = WORKER_TX.get() {
+            let _ = wtx.send(WorkerCmd::TgSyncUpdateConfig(self.settings.tg_sync.clone()));
+            let _ = wtx.send(WorkerCmd::TgSyncBackfill {
+                thread_ids,
+                max_messages_per_thread: limit,
+                thread_meta: meta,
+            });
+            self.show_toast("🚀 Đã bắt đầu đồng bộ lịch sử lên Telegram (tự giãn cách tránh rate-limit)…");
+        }
     }
 }
 
@@ -3059,6 +3174,32 @@ impl ZaloGuiApp {
                                 }
                                 let added = existing.messages.len().saturating_sub(old_len);
                                 if added > 0 {
+                                    if self.settings.tg_sync.enabled
+                                        && self.settings.tg_sync.has_credentials()
+                                        && !self.settings.tg_sync.is_excluded(&existing.id)
+                                    {
+                                        let tg_fresh: Vec<ChatMessage> = existing
+                                            .messages
+                                            .iter()
+                                            .filter(|m| {
+                                                !m.id.is_empty() && !old_ids.contains(&m.id)
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        if !tg_fresh.is_empty() {
+                                            if let Some(wtx) = WORKER_TX.get() {
+                                                let _ = wtx.send(
+                                                    WorkerCmd::TgSyncForwardMessages {
+                                                        thread_id: existing.id.clone(),
+                                                        thread_name: existing.name.clone(),
+                                                        is_group: existing.is_group,
+                                                        is_muted: is_thread_muted,
+                                                        messages: tg_fresh,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
                                     // Group Workspace: tin mới khớp từ khóa → toast ưu tiên.
                                     // Chỉ tin live (id chưa từng thấy) mới match — history
                                     // load (LoadGroupHistory merge) không bắn toast trùng.
@@ -3444,6 +3585,9 @@ impl ZaloGuiApp {
                     self.publish_known_threads();
                     if let Some(tx) = WORKER_TX.get() {
                         let _ = tx.send(WorkerCmd::RefreshThreads);
+                        let _ = tx.send(WorkerCmd::TgSyncUpdateConfig(
+                            self.settings.tg_sync.clone(),
+                        ));
                     }
                 }
                 GuiEvent::MessageSent {
@@ -3452,6 +3596,7 @@ impl ZaloGuiApp {
                     text,
                     msg_id,
                 } => {
+                    let mut tg_sent_copy: Option<(String, bool, ChatMessage)> = None;
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         t.preview = text.clone();
                         let now = crate::ui::clock();
@@ -3461,20 +3606,22 @@ impl ZaloGuiApp {
                         } else {
                             msg_id
                         };
-                        merge_sent_message(
-                            t,
-                            ChatMessage {
-                                id: final_id,
-                                client_message_id,
-                                sender: "Tôi".into(),
-                                text,
-                                time: now,
-                                is_outgoing: true,
-                                ts: (crate::login::unix_now() * 1000) as i64,
-                                ..Default::default()
-                            },
-                        );
+                        let cm = ChatMessage {
+                            id: final_id,
+                            client_message_id,
+                            sender: "Tôi".into(),
+                            text,
+                            time: now,
+                            is_outgoing: true,
+                            ts: (crate::login::unix_now() * 1000) as i64,
+                            ..Default::default()
+                        };
+                        tg_sent_copy = Some((t.name.clone(), t.is_group, cm.clone()));
+                        merge_sent_message(t, cm);
                         self.persist_threads_async();
+                    }
+                    if let Some((tname, is_grp, cm)) = tg_sent_copy {
+                        self.forward_to_tg_if_enabled(&thread_id, &tname, is_grp, vec![cm]);
                     }
                     // Gửi xong → xoá nháp thread này (RAM + SQLite).
                     self.draft_map.remove(&thread_id);
@@ -3526,11 +3673,16 @@ impl ZaloGuiApp {
                     self.status_msg = format!("Đã gửi nhãn dán lúc {}", crate::ui::clock());
                 }
                 GuiEvent::AttachmentSent { thread_id, msg } => {
+                    let mut tg_att_copy: Option<(String, bool, ChatMessage)> = None;
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         t.preview = msg.text.clone();
                         t.time = msg.time.clone();
+                        tg_att_copy = Some((t.name.clone(), t.is_group, msg.clone()));
                         merge_sent_message(t, msg);
                         self.persist_threads_async();
+                    }
+                    if let Some((tname, is_grp, cm)) = tg_att_copy {
+                        self.forward_to_tg_if_enabled(&thread_id, &tname, is_grp, vec![cm]);
                     }
                     self.status_msg = format!("Đã gửi đính kèm lúc {}", crate::ui::clock());
                 }
@@ -3541,6 +3693,7 @@ impl ZaloGuiApp {
                     msg_id,
                     quoted,
                 } => {
+                    let mut tg_quote_copy: Option<(String, bool, ChatMessage)> = None;
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         t.preview = text.clone();
                         let now = crate::ui::clock();
@@ -3550,23 +3703,25 @@ impl ZaloGuiApp {
                         } else {
                             msg_id
                         };
-                        merge_sent_message(
-                            t,
-                            ChatMessage {
-                                id: final_id,
-                                client_message_id,
-                                sender: "Tôi".into(),
-                                text,
-                                time: now,
-                                is_outgoing: true,
-                                ts: (crate::login::unix_now() * 1000) as i64,
-                                reply_to_id: Some(quoted.id.clone()),
-                                reply_to_sender: Some(quoted.sender.clone()),
-                                reply_to_text: Some(quoted.text.clone()),
-                                ..Default::default()
-                            },
-                        );
+                        let cm = ChatMessage {
+                            id: final_id,
+                            client_message_id,
+                            sender: "Tôi".into(),
+                            text,
+                            time: now,
+                            is_outgoing: true,
+                            ts: (crate::login::unix_now() * 1000) as i64,
+                            reply_to_id: Some(quoted.id.clone()),
+                            reply_to_sender: Some(quoted.sender.clone()),
+                            reply_to_text: Some(quoted.text.clone()),
+                            ..Default::default()
+                        };
+                        tg_quote_copy = Some((t.name.clone(), t.is_group, cm.clone()));
+                        merge_sent_message(t, cm);
                         self.persist_threads_async();
+                    }
+                    if let Some((tname, is_grp, cm)) = tg_quote_copy {
+                        self.forward_to_tg_if_enabled(&thread_id, &tname, is_grp, vec![cm]);
                     }
                     self.draft_map.remove(&thread_id);
                     self.draft_reply_map.remove(&thread_id);
@@ -4928,6 +5083,31 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::GroupSummaryReady { message } => {
                     self.show_toast(message);
+                }
+                GuiEvent::TgSyncTestResult(res) => {
+                    self.tg_test_pending = false;
+                    match &res {
+                        Ok(msg) => self.show_toast(msg.clone()),
+                        Err(err) => self.show_toast(format!("⚠️ {err}")),
+                    }
+                    self.tg_test_result = Some(res);
+                }
+                GuiEvent::TgSyncStatus {
+                    running,
+                    mapped_topics,
+                    synced_messages,
+                    last_error,
+                } => {
+                    self.tg_status_running = running;
+                    self.tg_mapped_topics = mapped_topics;
+                    self.tg_synced_messages = synced_messages;
+                    self.tg_last_error = last_error;
+                }
+                GuiEvent::TgSyncProgress(prog) => {
+                    if let Some(ref summary) = prog.summary {
+                        self.show_toast(summary.clone());
+                    }
+                    self.tg_backfill_progress = Some(prog);
                 }
                 GuiEvent::ThreadScriptsLoaded {
                     thread_id,

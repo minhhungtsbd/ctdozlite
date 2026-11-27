@@ -1599,6 +1599,7 @@ impl ZaloGuiApp {
                                             (SettingsTab::Account, lucide::USER, "Tài khoản"),
                                             (SettingsTab::Privacy, lucide::LOCK, "Quyền riêng tư"),
                                             (SettingsTab::Sync, lucide::REFRESH, "Đồng bộ tin nhắn"),
+                                            (SettingsTab::Telegram, lucide::SEND, "Đồng bộ Telegram"),
                                             (SettingsTab::Appearance, lucide::PAINTBRUSH, "Giao diện"),
                                             (SettingsTab::Notifications, lucide::BELL, "Thông báo"),
                                             (SettingsTab::Messages, lucide::MESSAGE_SQUARE, "Tin nhắn"),
@@ -1654,6 +1655,11 @@ impl ZaloGuiApp {
                                                 .clicked()
                                             {
                                                 self.settings_tab = tab;
+                                                if tab == SettingsTab::Telegram {
+                                                    if let Some(tx) = WORKER_TX.get() {
+                                                        let _ = tx.send(WorkerCmd::TgSyncRefreshStats);
+                                                    }
+                                                }
                                             }
                                             ui.add_space(2.0);
                                         }
@@ -1725,6 +1731,7 @@ impl ZaloGuiApp {
                                         SettingsTab::Account => "Quản lý tài khoản",
                                         SettingsTab::Privacy => "Quyền riêng tư",
                                         SettingsTab::Sync => "Đồng bộ tin nhắn",
+                                        SettingsTab::Telegram => "Đồng bộ Telegram",
                                         SettingsTab::Appearance => "Giao diện",
                                         SettingsTab::Notifications => "Thông báo",
                                         SettingsTab::Messages => "Tin nhắn",
@@ -2548,6 +2555,578 @@ impl ZaloGuiApp {
                                                         }
                                                     });
                                                 });
+                                        }
+                                        SettingsTab::Telegram => {
+                                            let mut tg_apply_now = false;
+                                            let mut tg_backfill_req: Option<Option<Vec<String>>> = None;
+
+                                            // ── Card 1: Connection & Status ─────────────────────────────
+                                            ui.label(
+                                                RichText::new("Kết nối Bot Telegram (Forum Topics)")
+                                                    .color(pal.text_primary)
+                                                    .size(13.5)
+                                                    .strong(),
+                                            );
+                                            ui.add_space(6.0);
+                                            egui::Frame::none()
+                                                .fill(pal.bg_elevated)
+                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .rounding(Rounding::same(8.0))
+                                                .inner_margin(Margin::symmetric(14.0, 12.0))
+                                                .show(ui, |ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            let (dot_col, st_txt) = if self.tg_status_running {
+                                                                (pal.accent_online, "● Đang đồng bộ nền")
+                                                            } else {
+                                                                (pal.text_secondary, "○ Chưa bật đồng bộ nền")
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(st_txt)
+                                                                    .color(dot_col)
+                                                                    .size(12.6)
+                                                                    .strong(),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "· Topic đã tạo: {} · Tin đã đồng bộ: {} · Loại trừ: {}",
+                                                                    self.tg_mapped_topics,
+                                                                    self.tg_synced_messages,
+                                                                    self.settings.tg_sync.excluded_threads.len()
+                                                                ))
+                                                                .color(pal.text_secondary)
+                                                                .size(12.0),
+                                                            );
+                                                        });
+                                                        if let Some(ref err) = self.tg_last_error {
+                                                            ui.add_space(3.0);
+                                                            ui.label(
+                                                                RichText::new(format!("⚠️ Lỗi gần nhất: {err}"))
+                                                                    .color(pal.danger)
+                                                                    .size(11.8),
+                                                            );
+                                                        }
+                                                        ui.add_space(8.0);
+                                                        ui.label(
+                                                            RichText::new("Bot Token (lấy từ @BotFather):")
+                                                                .color(pal.text_secondary)
+                                                                .size(12.0),
+                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            ui.add(
+                                                                egui::TextEdit::singleline(
+                                                                    &mut self.settings.tg_sync.bot_token,
+                                                                )
+                                                                .password(!self.tg_show_token)
+                                                                .hint_text("123456789:AAH...")
+                                                                .desired_width((content_w - 135.0).max(160.0)),
+                                                            );
+                                                            let eye_lbl = if self.tg_show_token { "Ẩn" } else { "Hiện" };
+                                                            if ui.button(RichText::new(eye_lbl).size(12.0)).clicked() {
+                                                                self.tg_show_token = !self.tg_show_token;
+                                                            }
+                                                        });
+                                                        ui.add_space(6.0);
+                                                        ui.label(
+                                                            RichText::new("Supergroup ID (nhóm Telegram đã bật Topics, số âm -100...):")
+                                                                .color(pal.text_secondary)
+                                                                .size(12.0),
+                                                        );
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.settings.tg_sync.group_id,
+                                                            )
+                                                            .hint_text("-1001234567890")
+                                                            .desired_width((content_w - 60.0).max(180.0)),
+                                                        );
+                                                        ui.add_space(6.0);
+                                                        ui.label(
+                                                            RichText::new("Owner Telegram User ID (tùy chọn — để trống = mọi thành viên trong nhóm riêng tư đều gửi được sang Zalo):")
+                                                                .color(pal.text_secondary)
+                                                                .size(12.0),
+                                                        );
+                                                        if ui
+                                                            .add(
+                                                                egui::TextEdit::singleline(
+                                                                    &mut self.tg_owner_input,
+                                                                )
+                                                                .hint_text("VD: 123456789 (hoặc để trống)")
+                                                                .desired_width(220.0),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            self.settings.tg_sync.owner_id = self
+                                                                .tg_owner_input
+                                                                .trim()
+                                                                .parse::<i64>()
+                                                                .unwrap_or(0);
+                                                        }
+                                                        ui.add_space(10.0);
+                                                        ui.horizontal(|ui| {
+                                                            if ui
+                                                                .add_enabled(
+                                                                    !self.tg_test_pending,
+                                                                    egui::Button::new(
+                                                                        RichText::new(if self.tg_test_pending {
+                                                                            "Đang kiểm tra…"
+                                                                        } else {
+                                                                            "Kiểm tra kết nối"
+                                                                        })
+                                                                        .size(12.6),
+                                                                    ),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.tg_test_pending = true;
+                                                                self.tg_test_result = None;
+                                                                if let Some(tx) = WORKER_TX.get() {
+                                                                    let _ = tx.send(
+                                                                        WorkerCmd::TgSyncTestConnection {
+                                                                            bot_token: self
+                                                                                .settings
+                                                                                .tg_sync
+                                                                                .bot_token
+                                                                                .trim()
+                                                                                .to_string(),
+                                                                            group_id: self
+                                                                                .settings
+                                                                                .tg_sync
+                                                                                .group_id
+                                                                                .trim()
+                                                                                .to_string(),
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }
+                                                            if ui
+                                                                .button(
+                                                                    RichText::new("Lưu & Áp dụng")
+                                                                        .size(12.6)
+                                                                        .strong(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                tg_apply_now = true;
+                                                            }
+                                                        });
+                                                        if let Some(ref res) = self.tg_test_result {
+                                                            ui.add_space(6.0);
+                                                            match res {
+                                                                Ok(msg) => {
+                                                                    ui.label(
+                                                                        RichText::new(msg)
+                                                                            .color(pal.accent_online)
+                                                                            .size(12.2),
+                                                                    );
+                                                                }
+                                                                Err(err) => {
+                                                                    ui.label(
+                                                                        RichText::new(format!("⚠️ {err}"))
+                                                                            .color(pal.danger)
+                                                                            .size(12.2),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                        ui.add_space(8.0);
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "Hướng dẫn nhanh: (1) Tạo bot tại @BotFather lấy Token → (2) Tạo nhóm Telegram riêng, bật \"Topics\" trong cài đặt nhóm và thêm bot làm Admin có quyền \"Manage Topics\" → (3) Dán Token + Group ID vào trên và bấm Kiểm tra.",
+                                                            )
+                                                            .color(pal.text_secondary)
+                                                            .size(11.6),
+                                                        );
+                                                    });
+                                                });
+
+                                            // ── Card 2: Modes, Chunking & Rate-Limit Pacing ─────────────
+                                            ui.add_space(14.0);
+                                            ui.label(
+                                                RichText::new("Chế độ đồng bộ & Tối ưu dung lượng")
+                                                    .color(pal.text_primary)
+                                                    .size(13.5)
+                                                    .strong(),
+                                            );
+                                            ui.add_space(6.0);
+                                            egui::Frame::none()
+                                                .fill(pal.bg_elevated)
+                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .rounding(Rounding::same(8.0))
+                                                .inner_margin(Margin::symmetric(14.0, 12.0))
+                                                .show(ui, |ui| {
+                                                    ui.vertical(|ui| {
+                                                        if ui
+                                                            .checkbox(
+                                                                &mut self.settings.tg_sync.enabled,
+                                                                "Bật tự động đồng bộ tất cả cuộc trò chuyện lên Telegram (1 hội thoại = 1 Topic)",
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            tg_apply_now = true;
+                                                        }
+                                                        if ui
+                                                            .checkbox(
+                                                                &mut self.settings.tg_sync.two_way,
+                                                                "Đồng bộ 2 chiều (Zalo ↔ Telegram: nhắn/gửi ảnh từ Topic Telegram về đúng hội thoại Zalo)",
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            tg_apply_now = true;
+                                                        }
+                                                        if ui
+                                                            .checkbox(
+                                                                &mut self.settings.tg_sync.sync_media,
+                                                                "Đồng bộ hình ảnh, album (gộp tối đa 10 ảnh), video, tệp đính kèm & voice",
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            tg_apply_now = true;
+                                                        }
+                                                        if ui
+                                                            .checkbox(
+                                                                &mut self.settings.tg_sync.mute_silent,
+                                                                "Hội thoại đang tắt tiếng trên Zalo → gửi im lặng trên Telegram",
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            tg_apply_now = true;
+                                                        }
+                                                        ui.add_space(8.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(
+                                                                RichText::new("Chia nhỏ file lớn (>48 MB):")
+                                                                    .color(pal.text_primary)
+                                                                    .size(12.4),
+                                                            );
+                                                            for mb in [25u64, 35u64, 45u64] {
+                                                                let sel = self.settings.tg_sync.chunk_size_mb == mb;
+                                                                if ui
+                                                                    .selectable_label(sel, format!("{mb} MB/phần"))
+                                                                    .clicked()
+                                                                {
+                                                                    self.settings.tg_sync.chunk_size_mb = mb;
+                                                                    tg_apply_now = true;
+                                                                }
+                                                            }
+                                                        });
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "File vượt quá giới hạn 50 MB của Bot API sẽ tự cắt thành .part001, .part002… kèm mã kiểm tra SHA-256.",
+                                                            )
+                                                            .color(pal.text_secondary)
+                                                            .size(11.6),
+                                                        );
+                                                        ui.add_space(6.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(
+                                                                RichText::new("Giãn cách đồng bộ lịch sử (tránh rate-limit):")
+                                                                    .color(pal.text_primary)
+                                                                    .size(12.4),
+                                                            );
+                                                            for (ms, lbl) in [
+                                                                (1500u64, "1.5 giây"),
+                                                                (3200u64, "3.2 giây (Khuyên dùng)"),
+                                                                (5000u64, "5.0 giây"),
+                                                            ] {
+                                                                let sel = self.settings.tg_sync.backfill_delay_ms == ms;
+                                                                if ui.selectable_label(sel, lbl).clicked() {
+                                                                    self.settings.tg_sync.backfill_delay_ms = ms;
+                                                                    tg_apply_now = true;
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                });
+
+                                            // ── Card 3: History Backfill ─────────────────────────────────
+                                            ui.add_space(14.0);
+                                            ui.label(
+                                                RichText::new("Đồng bộ ngược lịch sử tin nhắn & ảnh cũ lên Telegram")
+                                                    .color(pal.text_primary)
+                                                    .size(13.5)
+                                                    .strong(),
+                                            );
+                                            ui.add_space(6.0);
+                                            egui::Frame::none()
+                                                .fill(pal.bg_elevated)
+                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .rounding(Rounding::same(8.0))
+                                                .inner_margin(Margin::symmetric(14.0, 12.0))
+                                                .show(ui, |ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "Đọc lịch sử đã lưu trong ZBolt theo thứ tự cũ → mới, tự gom album ảnh, bỏ qua tin đã đồng bộ và tự nghỉ khi gặp giới hạn Telegram (429 retry_after).",
+                                                            )
+                                                            .color(pal.text_secondary)
+                                                            .size(12.0),
+                                                        );
+                                                        ui.add_space(6.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(
+                                                                RichText::new("Số tin tối đa / hội thoại:")
+                                                                    .color(pal.text_primary)
+                                                                    .size(12.4),
+                                                            );
+                                                            for (lim, lbl) in [
+                                                                (50usize, "50 tin"),
+                                                                (200usize, "200 tin"),
+                                                                (500usize, "500 tin"),
+                                                                (0usize, "Tất cả"),
+                                                            ] {
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        self.tg_backfill_limit == lim,
+                                                                        lbl,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    self.tg_backfill_limit = lim;
+                                                                }
+                                                            }
+                                                        });
+                                                        ui.add_space(8.0);
+                                                        let bf_active = self
+                                                            .tg_backfill_progress
+                                                            .as_ref()
+                                                            .is_some_and(|p| p.active);
+                                                        if bf_active {
+                                                            if let Some(ref p) = self.tg_backfill_progress {
+                                                                let frac = if p.total_msgs > 0 {
+                                                                    (p.done_msgs as f32 / p.total_msgs as f32)
+                                                                        .clamp(0.02, 1.0)
+                                                                } else {
+                                                                    0.05
+                                                                };
+                                                                ui.add(
+                                                                    egui::ProgressBar::new(frac)
+                                                                        .text(format!(
+                                                                            "{}/{} tin · {}/{} hội thoại",
+                                                                            p.done_msgs,
+                                                                            p.total_msgs,
+                                                                            p.done_threads,
+                                                                            p.total_threads
+                                                                        ))
+                                                                        .animate(true),
+                                                                );
+                                                                ui.add_space(4.0);
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "Đang đồng bộ: {}",
+                                                                        p.current_thread
+                                                                    ))
+                                                                    .color(pal.primary_hover)
+                                                                    .size(12.2),
+                                                                );
+                                                            }
+                                                            ui.add_space(6.0);
+                                                            if ui
+                                                                .button(
+                                                                    RichText::new("⏹ Dừng đồng bộ lịch sử")
+                                                                        .color(pal.danger)
+                                                                        .size(12.6),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                if let Some(tx) = WORKER_TX.get() {
+                                                                    let _ = tx.send(
+                                                                        WorkerCmd::TgSyncCancelBackfill,
+                                                                    );
+                                                                }
+                                                            }
+                                                        } else {
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                let cur_tid = self
+                                                                    .threads
+                                                                    .get(self.selected_thread_index)
+                                                                    .map(|t| (t.id.clone(), t.name.clone()));
+                                                                if let Some((tid, tname)) = cur_tid {
+                                                                    let short_n: String =
+                                                                        tname.chars().take(24).collect();
+                                                                    if ui
+                                                                        .button(
+                                                                            RichText::new(format!(
+                                                                                "📤 Đồng bộ hội thoại đang mở ({short_n})"
+                                                                            ))
+                                                                            .size(12.6)
+                                                                            .strong(),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        tg_backfill_req =
+                                                                            Some(Some(vec![tid]));
+                                                                    }
+                                                                }
+                                                                if ui
+                                                                    .button(
+                                                                        RichText::new(
+                                                                            "📚 Đồng bộ TẤT CẢ hội thoại",
+                                                                        )
+                                                                        .size(12.6),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    tg_backfill_req = Some(None);
+                                                                }
+                                                            });
+                                                            if let Some(Some(ref sum)) = self
+                                                                .tg_backfill_progress
+                                                                .as_ref()
+                                                                .map(|p| p.summary.clone())
+                                                            {
+                                                                ui.add_space(6.0);
+                                                                ui.label(
+                                                                    RichText::new(sum)
+                                                                        .color(pal.text_secondary)
+                                                                        .size(12.0),
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                                });
+
+                                            // ── Card 4: Excluded Conversations (Opt-Out) ─────────────────
+                                            ui.add_space(14.0);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Loại trừ hội thoại không đồng bộ ({} đã loại trừ)",
+                                                    self.settings.tg_sync.excluded_threads.len()
+                                                ))
+                                                .color(pal.text_primary)
+                                                .size(13.5)
+                                                .strong(),
+                                            );
+                                            ui.add_space(6.0);
+                                            egui::Frame::none()
+                                                .fill(pal.bg_elevated)
+                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .rounding(Rounding::same(8.0))
+                                                .inner_margin(Margin::symmetric(14.0, 12.0))
+                                                .show(ui, |ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.add(
+                                                                egui::TextEdit::singleline(
+                                                                    &mut self.tg_exclude_search,
+                                                                )
+                                                                .hint_text("Tìm cuộc trò chuyện để bật/tắt đồng bộ…")
+                                                                .desired_width((content_w - 170.0).max(160.0)),
+                                                            );
+                                                            if !self.settings.tg_sync.excluded_threads.is_empty()
+                                                                && ui
+                                                                    .button(
+                                                                        RichText::new("Bỏ loại trừ tất cả")
+                                                                            .size(12.0),
+                                                                    )
+                                                                    .clicked()
+                                                            {
+                                                                self.settings
+                                                                    .tg_sync
+                                                                    .excluded_threads
+                                                                    .clear();
+                                                                tg_apply_now = true;
+                                                            }
+                                                        });
+                                                        ui.add_space(6.0);
+                                                        let q_low = self.tg_exclude_search.trim().to_lowercase();
+                                                        let rows: Vec<(String, String, bool)> = self
+                                                            .threads
+                                                            .iter()
+                                                            .filter(|t| {
+                                                                q_low.is_empty()
+                                                                    || t.name.to_lowercase().contains(&q_low)
+                                                                    || t.id.to_lowercase().contains(&q_low)
+                                                            })
+                                                            .take(80)
+                                                            .map(|t| (t.id.clone(), t.name.clone(), t.is_group))
+                                                            .collect();
+                                                        egui::ScrollArea::vertical()
+                                                            .id_salt("tg_exclude_threads_scroll")
+                                                            .max_height(210.0)
+                                                            .auto_shrink([false, true])
+                                                            .show(ui, |ui| {
+                                                                if rows.is_empty() {
+                                                                    ui.label(
+                                                                        RichText::new("Không tìm thấy hội thoại phù hợp.")
+                                                                            .color(pal.text_secondary)
+                                                                            .size(12.0),
+                                                                    );
+                                                                }
+                                                                for (tid, tname, is_grp) in rows {
+                                                                    let is_excl = self
+                                                                        .settings
+                                                                        .tg_sync
+                                                                        .is_excluded(&tid);
+                                                                    ui.horizontal(|ui| {
+                                                                        let tag = if is_grp { "[Nhóm]" } else { "[1-1]" };
+                                                                        ui.label(
+                                                                            RichText::new(tag)
+                                                                                .color(pal.text_secondary)
+                                                                                .size(11.4),
+                                                                        );
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                RichText::new(&tname)
+                                                                                    .color(if is_excl {
+                                                                                        pal.text_secondary
+                                                                                    } else {
+                                                                                        pal.text_primary
+                                                                                    })
+                                                                                    .size(12.4),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                        ui.with_layout(
+                                                                            Layout::right_to_left(Align::Center),
+                                                                            |ui| {
+                                                                                let btn_txt = if is_excl {
+                                                                                    RichText::new("🚫 Đã loại trừ")
+                                                                                        .color(pal.danger)
+                                                                                        .size(11.8)
+                                                                                } else {
+                                                                                    RichText::new("✅ Đang đồng bộ")
+                                                                                        .color(pal.accent_online)
+                                                                                        .size(11.8)
+                                                                                };
+                                                                                if ui.button(btn_txt).clicked() {
+                                                                                    if is_excl {
+                                                                                        self.settings
+                                                                                            .tg_sync
+                                                                                            .excluded_threads
+                                                                                            .remove(&tid);
+                                                                                    } else {
+                                                                                        self.settings
+                                                                                            .tg_sync
+                                                                                            .excluded_threads
+                                                                                            .insert(tid);
+                                                                                    }
+                                                                                    tg_apply_now = true;
+                                                                                }
+                                                                            },
+                                                                        );
+                                                                    });
+                                                                }
+                                                            });
+                                                    });
+                                                });
+
+                                            if tg_apply_now {
+                                                self.settings.tg_sync.bot_token =
+                                                    self.settings.tg_sync.bot_token.trim().to_string();
+                                                self.settings.tg_sync.group_id =
+                                                    self.settings.tg_sync.group_id.trim().to_string();
+                                                self.settings.save();
+                                                if let Some(tx) = WORKER_TX.get() {
+                                                    let _ = tx.send(WorkerCmd::TgSyncUpdateConfig(
+                                                        self.settings.tg_sync.clone(),
+                                                    ));
+                                                }
+                                                self.show_toast("✅ Đã lưu & áp dụng cấu hình Đồng bộ Telegram");
+                                            }
+                                            if let Some(bf_ids) = tg_backfill_req {
+                                                let lim = self.tg_backfill_limit;
+                                                self.trigger_tg_backfill(bf_ids, lim);
+                                            }
                                         }
                                         SettingsTab::Appearance => {
                                             ui.label(RichText::new("Phong cách giao diện").color(pal.text_primary).size(13.5).strong());
