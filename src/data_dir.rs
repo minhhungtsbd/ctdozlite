@@ -13,7 +13,9 @@ pub enum Platform<'a> {
     MacOs,
     /// `$XDG_DATA_HOME/ctdozlite`, else `~/.local/share/ctdozlite`.
     Linux { xdg_data_home: Option<&'a Path> },
-    /// The working directory (legacy behaviour, kept for Windows).
+    /// `%LOCALAPPDATA%\ctdozlite`, else `%USERPROFILE%\AppData\Local\ctdozlite`, else `cwd`.
+    Windows { local_app_data: Option<&'a Path> },
+    /// The working directory fallback for other platforms.
     Other,
 }
 
@@ -88,13 +90,24 @@ pub fn resolve(
             true,
         ));
     }
-    // macOS and Linux: GUI, CLI, TUI, agent and MCP share one per-user folder whatever the
-    // working directory, so launching from the app menu or a terminal sees the same session
-    // and SQLite. `--data-dir` still wins. Windows keeps the working directory.
+    // macOS, Linux, and Windows: GUI, CLI, TUI, agent and MCP share one per-user folder
+    // whatever the working directory, so launching a portable binary from Downloads never
+    // litters Downloads with session/cache/database files. `--data-dir` still wins.
     let _ = executable;
+    let is_abs_path = |p: &Path| {
+        p.is_absolute()
+            || p.to_str().is_some_and(|s| {
+                s.starts_with('/')
+                    || s.starts_with('\\')
+                    || (s.len() >= 3
+                        && s.as_bytes()[0].is_ascii_alphabetic()
+                        && s.as_bytes()[1] == b':'
+                        && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/'))
+            })
+    };
     let absolute_home = || -> Result<&Path> {
         let home = home.context("Cần HOME để xác định thư mục dữ liệu")?;
-        if !home.is_absolute() && !home.to_str().is_some_and(|s| s.starts_with('/')) {
+        if !is_abs_path(home) {
             bail!("HOME phải là đường dẫn tuyệt đối");
         }
         Ok(home)
@@ -106,13 +119,20 @@ pub fn resolve(
         ),
         Platform::Linux { xdg_data_home } => {
             // The XDG spec says a relative XDG_DATA_HOME is invalid and must be ignored.
-            let data_home = match xdg_data_home
-                .filter(|p| p.is_absolute() || p.to_str().is_some_and(|s| s.starts_with('/')))
-            {
+            let data_home = match xdg_data_home.filter(|p| is_abs_path(p)) {
                 Some(dir) => dir.to_path_buf(),
                 None => absolute_home()?.join(".local/share"),
             };
             (data_home.join("ctdozlite"), true)
+        }
+        Platform::Windows { local_app_data } => {
+            if let Some(dir) = local_app_data.filter(|p| is_abs_path(p)) {
+                (dir.join("ctdozlite"), true)
+            } else if let Some(user_home) = home.filter(|p| is_abs_path(p)) {
+                (user_home.join("AppData").join("Local").join("ctdozlite"), true)
+            } else {
+                (cwd.to_path_buf(), false)
+            }
         }
         Platform::Other => (cwd.to_path_buf(), false),
     };
@@ -160,21 +180,31 @@ pub fn initialize(args: &[String]) -> Result<PathBuf> {
     let cwd = std::env::current_dir().context("Không xác định được thư mục làm việc")?;
     let executable =
         std::env::current_exe().context("Không xác định được đường dẫn chương trình")?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
     let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let platform = if cfg!(target_os = "macos") {
         Platform::MacOs
     } else if cfg!(target_os = "linux") {
         Platform::Linux {
             xdg_data_home: xdg_data_home.as_deref(),
         }
+    } else if cfg!(target_os = "windows") {
+        Platform::Windows {
+            local_app_data: local_app_data.as_deref(),
+        }
     } else {
         Platform::Other
     };
     let (path, private) = resolve(args, &cwd, &executable, home.as_deref(), platform)?;
-    if matches!(platform, Platform::Linux { .. }) && !has_explicit_data_dir(args) {
-        // Before 0.1.3 Linux stored everything in the working directory, so data sits in
-        // whichever folder the app was started from (usually HOME for menu launches).
+    if matches!(platform, Platform::Linux { .. } | Platform::Windows { .. })
+        && !has_explicit_data_dir(args)
+    {
+        // Older builds stored app data in the working directory (e.g. Downloads for portable
+        // Windows binaries). Migrate existing data once into the per-user folder without
+        // deleting the original copy.
         let candidates = legacy_candidates(&path, &cwd, home.as_deref());
         match migrate_legacy_data(&path, &candidates) {
             Ok(Some(from)) => eprintln!(
@@ -719,5 +749,24 @@ mod tests {
         assert_eq!(from, Some(newer));
         assert_eq!(std::fs::read(target.join("session.json")).unwrap(), b"newer");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn windows_resolves_local_app_data_instead_of_downloads_cwd() {
+        let cwd = Path::new(r"C:\Users\minhh\Downloads");
+        let exe = Path::new(r"C:\Users\minhh\Downloads\ctdozlite.exe");
+        let local = Path::new(r"C:\Users\minhh\AppData\Local");
+        let (path, private) = resolve(
+            &[],
+            cwd,
+            exe,
+            Some(Path::new(r"C:\Users\minhh")),
+            Platform::Windows {
+                local_app_data: Some(local),
+            },
+        )
+        .unwrap();
+        assert_eq!(path, local.join("ctdozlite"));
+        assert!(private);
     }
 }

@@ -155,6 +155,10 @@ fn default_cli_storage_and_version_does_not_prepare_storage() {
     command
         .env("HOME", &fake_home.0)
         .env("XDG_DATA_HOME", fake_home.0.join("xdg"));
+    #[cfg(target_os = "windows")]
+    command
+        .env("LOCALAPPDATA", fake_home.0.join("local"))
+        .env("USERPROFILE", &fake_home.0);
     let result = command.output().unwrap();
     assert!(
         result.status.success(),
@@ -171,7 +175,9 @@ fn default_cli_storage_and_version_does_not_prepare_storage() {
     };
     #[cfg(target_os = "linux")]
     let expected = fake_home.0.join("xdg/ctdozlite");
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    let expected = fake_home.0.join("local").join("ctdozlite");
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let expected = fixture.0.clone();
 
     assert_eq!(
