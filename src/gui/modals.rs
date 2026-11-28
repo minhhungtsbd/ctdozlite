@@ -4600,86 +4600,6 @@ impl ZaloGuiApp {
                                                         ui.with_layout(
                                                             Layout::right_to_left(Align::Center),
                                                             |ui| {
-                                                                if let Some(ref info) = info_opt {
-                                                                    if info.has_update {
-                                                                        if let (
-                                                                            Some(dl_url),
-                                                                            Some(asset_name),
-                                                                        ) = (
-                                                                            info.download_url
-                                                                                .clone(),
-                                                                            info.asset_name.clone(),
-                                                                        ) {
-                                                                            let upd_lbl = if self
-                                                                                .update_downloading
-                                                                            {
-                                                                                "Đang cập nhật…"
-                                                                                    .to_string()
-                                                                            } else {
-                                                                                format!(
-                                                                                    "Cập nhật v{}",
-                                                                                    info.latest_version
-                                                                                )
-                                                                            };
-                                                                            let upd_btn =
-                                                                                egui::Button::new(
-                                                                                    RichText::new(
-                                                                                        upd_lbl,
-                                                                                    )
-                                                                                    .size(12.5)
-                                                                                    .color(
-                                                                                        Color32::WHITE,
-                                                                                    )
-                                                                                    .strong(),
-                                                                                )
-                                                                                .fill(
-                                                                                    pal.accent_online,
-                                                                                )
-                                                                                .rounding(
-                                                                                    Rounding::same(
-                                                                                        8.0,
-                                                                                    ),
-                                                                                )
-                                                                                .min_size(
-                                                                                    Vec2::new(
-                                                                                        132.0, 34.0,
-                                                                                    ),
-                                                                                );
-                                                                            if ui
-                                                                                .add_enabled(
-                                                                                    !self.update_downloading,
-                                                                                    upd_btn,
-                                                                                )
-                                                                                .on_hover_cursor(
-                                                                                    CursorIcon::PointingHand,
-                                                                                )
-                                                                                .clicked()
-                                                                            {
-                                                                                self.update_downloading =
-                                                                                    true;
-                                                                                self.update_progress =
-                                                                                    Some((
-                                                                                        0,
-                                                                                        info.asset_size,
-                                                                                    ));
-                                                                                if let Some(tx) =
-                                                                                    WORKER_TX.get()
-                                                                                {
-                                                                                    let _ = tx.send(
-                                                                                        WorkerCmd::DownloadAndApplyUpdate {
-                                                                                            download_url: dl_url,
-                                                                                            asset_name,
-                                                                                            target_version: info.latest_version.clone(),
-                                                                                            expected_sha256: info.expected_sha256.clone(),
-                                                                                        },
-                                                                                    );
-                                                                                }
-                                                                            }
-                                                                            return;
-                                                                        }
-                                                                    }
-                                                                }
-
                                                                 let chk_lbl = if self.update_checking
                                                                 {
                                                                     "Đang kiểm tra…".to_string()
@@ -5117,7 +5037,6 @@ impl ZaloGuiApp {
         }
 
         let mut open = true;
-        let mut trigger_download = false;
         let mut skip_this_version = false;
         let mut remind_later = false;
 
@@ -5365,34 +5284,9 @@ impl ZaloGuiApp {
                             );
                         }
 
-                        // 4. Bottom Action Bar (Crisp high-contrast emerald primary button)
+                        // 4. Bottom Action Bar (self-update button removed for personal custom builds)
                         ui.add_space(14.0);
                         ui.horizontal(|ui| {
-                            if info.download_url.is_some() && info.asset_name.is_some() {
-                                let btn_lbl = if self.update_downloading {
-                                    "Đang cập nhật…".to_string()
-                                } else {
-                                    format!("Cập nhật ngay (v{})", info.latest_version)
-                                };
-                                let upd_btn = egui::Button::new(
-                                    RichText::new(btn_lbl)
-                                        .size(12.8)
-                                        .color(Color32::WHITE)
-                                        .strong(),
-                                )
-                                .fill(Color32::from_rgb(22, 163, 74))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 197, 94)))
-                                .rounding(Rounding::same(8.0))
-                                .min_size(Vec2::new(168.0, 36.0));
-                                if ui
-                                    .add_enabled(!self.update_downloading, upd_btn)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    trigger_download = true;
-                                }
-                            }
-
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -5453,22 +5347,6 @@ impl ZaloGuiApp {
                         });
                     });
             });
-        if trigger_download {
-            if let (Some(dl_url), Some(asset_name)) =
-                (info.download_url.clone(), info.asset_name.clone())
-            {
-                self.update_downloading = true;
-                self.update_progress = Some((0, info.asset_size));
-                if let Some(tx) = WORKER_TX.get() {
-                    let _ = tx.send(WorkerCmd::DownloadAndApplyUpdate {
-                        download_url: dl_url,
-                        asset_name,
-                        target_version: info.latest_version.clone(),
-                        expected_sha256: info.expected_sha256.clone(),
-                    });
-                }
-            }
-        }
         if skip_this_version {
             self.settings.skipped_update_version = info.latest_version;
             self.settings.save();

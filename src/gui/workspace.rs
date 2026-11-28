@@ -6590,50 +6590,6 @@ impl ZaloGuiApp {
                                                 {
                                                     self.update_modal_open = true;
                                                 }
-                                                if !self.update_downloading {
-                                                    if let (Some(dl_url), Some(asset_name)) =
-                                                        (upd.download_url.clone(), upd.asset_name.clone())
-                                                    {
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    RichText::new(format!(
-                                                                        "⬇ Cập nhật v{}",
-                                                                        upd.latest_version
-                                                                    ))
-                                                                    .size(11.5)
-                                                                    .color(Color32::WHITE)
-                                                                    .strong(),
-                                                                )
-                                                                .fill(pal.accent_online)
-                                                                .rounding(Rounding::same(5.0)),
-                                                            )
-                                                            .on_hover_cursor(
-                                                                CursorIcon::PointingHand,
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            self.update_downloading = true;
-                                                            self.update_progress =
-                                                                Some((0, upd.asset_size));
-                                                            self.update_modal_open = true;
-                                                            if let Some(tx) = WORKER_TX.get() {
-                                                                let _ = tx.send(
-                                                                    WorkerCmd::DownloadAndApplyUpdate {
-                                                                        download_url: dl_url,
-                                                                        asset_name,
-                                                                        target_version: upd
-                                                                            .latest_version
-                                                                            .clone(),
-                                                                        expected_sha256: upd
-                                                                            .expected_sha256
-                                                                            .clone(),
-                                                                    },
-                                                                );
-                                                            }
-                                                        }
-                                                    }
-                                                }
                                             },
                                         );
                                     });

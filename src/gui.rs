@@ -4696,18 +4696,15 @@ impl ZaloGuiApp {
                                     == Some(info.latest_version.as_str());
                                 if !is_skipped {
                                     self.show_toast(msg);
-                                    if !already_notified || !silent {
+                                    if !silent {
                                         self.last_notified_update_version =
                                             Some(info.latest_version.clone());
                                         self.update_modal_open = true;
                                         self.update_banner_dismissed = false;
-                                        if self.settings.enable_notifications {
-                                            crate::updater::notify_os_new_update(
-                                                &info.latest_version,
-                                                &info.current_version,
-                                                &info.release_title,
-                                            );
-                                        }
+                                    } else if !already_notified {
+                                        // Personal self-built binary: keep check informational only, never auto-pop modal.
+                                        self.last_notified_update_version =
+                                            Some(info.latest_version.clone());
                                     }
                                 }
                             } else {
