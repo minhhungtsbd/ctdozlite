@@ -1061,7 +1061,6 @@ impl ZaloGuiApp {
 
                 ui.add_space(4.0);
 
-                // 2. Tab Body
                 match self.sticker_tab {
                     StickerTab::Recent => {
                         let recent_emojis = self.settings.recent_emojis.clone();

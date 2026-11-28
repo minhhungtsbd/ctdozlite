@@ -251,11 +251,12 @@ fn legacy_candidates(target: &Path, cwd: &Path, home: Option<&Path>) -> Vec<Path
 
 /// Top-level entries that make up a data folder. Logs and crash dumps stay behind.
 fn is_data_entry(name: &str) -> bool {
-    const NAMES: [&str; 15] = [
+    const NAMES: [&str; 16] = [
         "zalo_history.db",
         "zalo_history.db-wal",
         "zalo_history.db-shm",
         "app_settings.json",
+        "app_lock.json",
         "theme.json",
         "custom_stickers.json",
         "autoreply_rules.json",
@@ -282,7 +283,13 @@ fn has_app_data(dir: &Path) -> bool {
 
 /// Newest modification time among the markers, used to pick between several legacy folders.
 fn data_mtime(dir: &Path) -> std::time::SystemTime {
-    ["session.json", "zalo_history.db", "accounts", "app_settings.json"]
+    [
+        "session.json",
+        "zalo_history.db",
+        "accounts",
+        "app_settings.json",
+        "app_lock.json",
+    ]
         .iter()
         .filter_map(|name| std::fs::metadata(dir.join(name)).ok()?.modified().ok())
         .max()
