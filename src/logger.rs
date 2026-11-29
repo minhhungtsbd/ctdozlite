@@ -150,7 +150,7 @@ pub fn log_error(context: &str, err: &str) {
 pub fn log_sync(msg: &str) {
     use std::io::Write;
     let candidates: [std::path::PathBuf; 2] = [
-        std::path::PathBuf::from("sync_debug.log"),
+        crate::data_dir::active_data_dir().join("sync_debug.log"),
         std::env::temp_dir().join("ctdozlite_sync_debug.log"),
     ];
     for path in &candidates {

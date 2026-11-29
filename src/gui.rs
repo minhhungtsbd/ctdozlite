@@ -1044,6 +1044,11 @@ pub enum GuiEvent {
     },
     /// Live progress or completion report for Telegram history backfill.
     TgSyncProgress(crate::tg_bridge::TgBackfillProgress),
+    /// Multi-frame animated GIF decoded off the UI thread (`Vec<(frame, delay_ms)>`).
+    AnimatedImageReady {
+        key: String,
+        frames: Vec<(egui::ColorImage, u32)>,
+    },
     /// Worker detected an OS sleep/hibernate wall-clock jump exceeding the threshold.
     SystemWakeDetected { jump_secs: i64 },
     /// Periodic 5-second watchdog heartbeat emitted only when idle auto-lock is active.
@@ -1170,6 +1175,31 @@ impl ActiveCallOverlay {
             invite_search_query: String::new(),
             quick_reply_popover_open: false,
         }
+    }
+}
+
+/// GPU-resident frames for an animated GIF, ticked only while visible on screen.
+struct AnimatedTexture {
+    frames: Vec<(TextureHandle, u32)>,
+    total_ms: u64,
+    started_at: std::time::Instant,
+}
+
+impl AnimatedTexture {
+    fn frame_at(&self, now: std::time::Instant) -> (&TextureHandle, u64) {
+        if self.frames.len() <= 1 || self.total_ms == 0 {
+            return (&self.frames[0].0, 1000);
+        }
+        let elapsed = now.saturating_duration_since(self.started_at).as_millis() as u64;
+        let mut pos = elapsed % self.total_ms;
+        for (tex, delay_ms) in &self.frames {
+            let d = (*delay_ms as u64).max(20);
+            if pos < d {
+                return (tex, (d - pos).max(16));
+            }
+            pos -= d;
+        }
+        (&self.frames[0].0, 100)
     }
 }
 
@@ -1985,6 +2015,7 @@ pub struct ZaloGuiApp {
     sticker_picker_open: bool,
     sticker_tab: StickerTab,
     sticker_textures: HashMap<String, TextureHandle>,
+    animated_textures: HashMap<String, AnimatedTexture>,
     texture_lru: crate::media_resources::ResourceLru,
     last_frame_textures: HashSet<String>,
     loading_stickers: HashSet<String>,
@@ -2422,6 +2453,7 @@ impl ZaloGuiApp {
             sticker_picker_open: false,
             sticker_tab: StickerTab::Popular,
             sticker_textures: HashMap::new(),
+            animated_textures: HashMap::new(),
             texture_lru: crate::media_resources::ResourceLru::new(
                 crate::media_resources::TEXTURE_BUDGET,
             ),
@@ -3797,7 +3829,43 @@ impl ZaloGuiApp {
         );
     }
 
-    /// Uploads at most `MAX_TEXTURE_UPLOADS_PER_FRAME` pending textures and schedules another frame if more wait.
+    /// Advance visible animated GIF textures to their current frame and schedule the next
+    /// repaint only at the shortest upcoming frame delay (0 CPU/repaints when offscreen).
+    fn tick_animated_textures(&mut self, ctx: &egui::Context) {
+        if self.animated_textures.is_empty() {
+            return;
+        }
+        // Drop animations whose base texture was evicted from LRU or cleared on account switch.
+        self.animated_textures
+            .retain(|k, _| self.sticker_textures.contains_key(k));
+        if self.animated_textures.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let viewer_keys = self
+            .image_viewer
+            .as_ref()
+            .map(|v| (v.tex_key.as_str(), v.hd_tex_key.as_deref()));
+        let mut min_next_ms: Option<u64> = None;
+        for (key, anim) in &self.animated_textures {
+            let visible = self.last_frame_textures.contains(key)
+                || viewer_keys.is_some_and(|(tk, hk)| tk == key || hk == Some(key.as_str()));
+            if !visible {
+                continue;
+            }
+            let (tex, next_ms) = anim.frame_at(now);
+            self.sticker_textures.insert(key.clone(), tex.clone());
+            min_next_ms = Some(match min_next_ms {
+                Some(cur) => cur.min(next_ms),
+                None => next_ms,
+            });
+        }
+        if let Some(wait_ms) = min_next_ms {
+            ctx.request_repaint_after(Duration::from_millis(wait_ms.clamp(16, 1000)));
+        }
+    }
+
+    /// Uploads at most MAX_TEXTURE_UPLOADS_PER_FRAME pending textures and schedules another frame if more wait.
     fn drain_pending_texture_uploads(&mut self, ctx: &egui::Context) {
         if self.pending_texture_uploads.is_empty() {
             return;
@@ -5167,6 +5235,51 @@ impl ZaloGuiApp {
                         push_pending_texture_upload(&mut self.pending_texture_uploads, key, image);
                     }
                 }
+                GuiEvent::AnimatedImageReady { key, frames } => {
+                    self.failed_stickers.remove(&key);
+                    if let Some((first_img, _)) = frames.first() {
+                        if key.starts_with("thumb_") {
+                            record_photo_dims(&key, first_img.size);
+                        }
+                        let mut total_bytes: u64 = 0;
+                        let mut total_ms: u64 = 0;
+                        let mut handles = Vec::with_capacity(frames.len());
+                        for (idx, (img, delay_ms)) in frames.into_iter().enumerate() {
+                            let bytes = (img.size[0] as u64)
+                                .saturating_mul(img.size[1] as u64)
+                                .saturating_mul(4);
+                            total_bytes = total_bytes.saturating_add(bytes);
+                            let d = (delay_ms as u64).max(20);
+                            total_ms = total_ms.saturating_add(d);
+                            let tex = ctx.load_texture(
+                                format!("{key}#f{idx}"),
+                                img,
+                                TextureOptions::LINEAR,
+                            );
+                            handles.push((tex, delay_ms.max(20)));
+                        }
+                        let first_tex = handles[0].0.clone();
+                        install_uploaded_texture(
+                            &mut self.sticker_textures,
+                            &mut self.texture_lru,
+                            &mut self.last_frame_textures,
+                            &mut self.loading_stickers,
+                            key.clone(),
+                            first_tex,
+                            total_bytes,
+                            self.active_call.is_some(),
+                        );
+                        self.animated_textures.insert(
+                            key,
+                            AnimatedTexture {
+                                frames: handles,
+                                total_ms,
+                                started_at: std::time::Instant::now(),
+                            },
+                        );
+                        ctx.request_repaint();
+                    }
+                }
                 GuiEvent::StickerImageFailed { key } => {
                     if handle_sticker_fetch_failure(
                         &mut self.loading_stickers,
@@ -6357,6 +6470,9 @@ impl ZaloGuiApp {
 
         self.check_events(ctx);
         let parked = self.is_parked_in_windows_tray();
+        if !parked {
+            self.tick_animated_textures(ctx);
+        }
         if !parked {
             self.drain_pending_texture_uploads(ctx);
         }
@@ -8053,6 +8169,26 @@ pub fn tray_notification_body(mask_notifications: bool, body: &str) -> &str {
 
 #[cfg(test)]
 mod zbolt_settings_tests {
+    #[test]
+    fn gif_decoder_extracts_multiple_frames_from_bundled_animated_gif() {
+        let gif_bytes = include_bytes!("assets/ami_fat_cat/ami_fat_cat_01.gif");
+        assert!(super::worker::is_gif_magic(gif_bytes));
+        let frames = super::worker::decode_animated_gif_frames(gif_bytes, 256)
+            .expect("bundled ami_fat_cat_01.gif should decode as multi-frame animation");
+        assert!(frames.len() > 1, "expected >1 frames, got {}", frames.len());
+        for (img, delay_ms) in &frames {
+            assert!(img.size[0] > 0 && img.size[1] > 0);
+            assert!(img.size[0] <= 256 && img.size[1] <= 256);
+            assert!(*delay_ms >= 20 && *delay_ms <= 2000);
+        }
+    }
+
+    #[test]
+    fn gif_magic_rejects_png_and_empty_slices() {
+        assert!(!super::worker::is_gif_magic(b""));
+        assert!(!super::worker::is_gif_magic(b"\x89PNG\r\n\x1a\n"));
+        assert!(super::worker::is_gif_magic(b"GIF89a\x01\x00"));
+    }
     #[test]
     fn app_settings_zalo_pc_style_and_recent_icons() {
         let mut settings = super::AppSettings::default();

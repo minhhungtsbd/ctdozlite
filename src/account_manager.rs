@@ -49,7 +49,7 @@ fn account_label(uin: &str, display_name: &str, phone: &str) -> String {
 }
 
 pub fn accounts_dir() -> PathBuf {
-    PathBuf::from("accounts")
+    crate::data_dir::active_data_dir().join("accounts")
 }
 
 /// Return the accounts directory inside `data_dir`.
@@ -105,7 +105,7 @@ fn refresh_session_snapshot_unlocked(data_dir: &Path, uin: &str) -> Result<bool>
 /// Returns an error when the live session cannot be read or the snapshot cannot be written.
 pub fn refresh_session_snapshot(uin: &str) -> Result<bool> {
     let _wipe_guard = lock_credential_wipe();
-    refresh_session_snapshot_unlocked(Path::new("."), uin)
+    refresh_session_snapshot_unlocked(&crate::data_dir::active_data_dir(), uin)
 }
 
 /// Legacy shared image cache, still used while no account is signed in.
@@ -327,7 +327,7 @@ pub fn has_any_saved_credentials_in(data_dir: &Path) -> bool {
 
 /// True when the active data directory contains any saved session or account snapshot.
 pub fn has_any_saved_credentials() -> bool {
-    has_any_saved_credentials_in(Path::new("."))
+    has_any_saved_credentials_in(&crate::data_dir::active_data_dir())
 }
 
 /// Delete `session.json`, `app_lock.json`, and all `accounts/<uin>.json` credential snapshots
@@ -362,7 +362,7 @@ pub fn wipe_all_saved_session_credentials_in(data_dir: &Path) -> Result<usize> {
 
 /// Wipe all saved session credentials and `app_lock.json` in the active data directory.
 pub fn wipe_all_saved_session_credentials() -> Result<usize> {
-    wipe_all_saved_session_credentials_in(Path::new("."))
+    wipe_all_saved_session_credentials_in(&crate::data_dir::active_data_dir())
 }
 
 /// List all saved accounts in the `accounts/` directory.
@@ -444,7 +444,7 @@ pub fn remove_legacy_shared_caches_in(data_dir: &Path) {
 /// Remove legacy root cache/DB files (`threads_cache.json`, `zalo_history.db` + WAL/SHM)
 /// so multi-account switches or QR logins never inherit another account's data.
 pub fn remove_legacy_shared_caches() {
-    remove_legacy_shared_caches_in(Path::new("."));
+    remove_legacy_shared_caches_in(&crate::data_dir::active_data_dir());
 }
 
 fn any_account_history_db_exists(dir: &Path) -> bool {
@@ -511,7 +511,7 @@ fn save_current_account_snapshot_unlocked(data_dir: &Path, uin: &str) -> Result<
 /// when zero `accounts/*_history.db` existed before).
 pub fn save_current_account_snapshot(uin: &str) -> Result<()> {
     let _wipe_guard = lock_credential_wipe();
-    save_current_account_snapshot_unlocked(Path::new("."), uin)
+    save_current_account_snapshot_unlocked(&crate::data_dir::active_data_dir(), uin)
 }
 
 /// Guarded background snapshot sync parameterized by `data_dir`, epoch source, and active UIN
@@ -552,7 +552,7 @@ where
 /// if [`active_uin`] was cleared, or if `session.json` no longer exists.
 pub fn sync_background_account_snapshot(uin: &str, epoch_at_read: u64) -> Result<bool> {
     sync_background_account_snapshot_in_with(
-        Path::new("."),
+        &crate::data_dir::active_data_dir(),
         uin,
         epoch_at_read,
         &CREDENTIAL_WIPE_EPOCH,
@@ -578,7 +578,7 @@ pub fn switch_to_account(current_uin: &str, target_uin: &str) -> Result<()> {
         anyhow::bail!("Không tìm thấy dữ liệu phiên của tài khoản {target_uin}");
     }
     let text = std::fs::read_to_string(&target_session)?;
-    crate::data_dir::write_private_atomic(Path::new("session.json"), text.as_bytes())?;
+    crate::data_dir::write_private_atomic(&crate::data_dir::active_data_dir().join("session.json"), text.as_bytes())?;
     set_active_uin(target_uin);
     Ok(())
 }

@@ -172,6 +172,18 @@ pub fn prepare(path: &Path, private: bool) -> Result<()> {
     Ok(())
 }
 
+static ACTIVE_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Return the pinned data directory selected by [`initialize`], or `"."` in tests where
+/// `initialize` was not called. Using this helper prevents accidental writes into a changed
+/// process CWD if an external/OS call mutates the working directory.
+pub fn active_data_dir() -> PathBuf {
+    ACTIVE_DATA_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// Select storage once before workers or persistent state are opened.
 ///
 /// # Errors
@@ -220,6 +232,7 @@ pub fn initialize(args: &[String]) -> Result<PathBuf> {
     // Legacy storage callers use relative paths; switch once before creating workers.
     std::env::set_current_dir(&path)
         .with_context(|| format!("Không chọn được thư mục dữ liệu {}", path.display()))?;
+    let _ = ACTIVE_DATA_DIR.set(path.clone());
     Ok(path)
 }
 

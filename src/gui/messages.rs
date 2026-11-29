@@ -468,17 +468,25 @@ pub(super) fn open_external_url_with_monitor(
 pub(super) fn pick_native_folder_dialog(title: &str) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        // IFileDialog với FOS_PICKFOLDERS qua PowerShell (tránh COM-FFI tay):
-        // mở dialog chọn thư mục, in ra FullName khi OK.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Out-of-process STA PowerShell folder dialog so browsing never mutates ZBolt's CWD.
         let title_esc = title.replace('\'', "''");
         let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+             Add-Type -AssemblyName System.Windows.Forms; \
+             [System.Windows.Forms.Application]::EnableVisualStyles(); \
              $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
              $d.Description = '{title_esc}'; $d.ShowNewFolderButton = $true; \
-             if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }}"
+             $owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; \
+             if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+                 [Console]::Out.WriteLine($d.SelectedPath) \
+             }}; \
+             $owner.Dispose(); $d.Dispose()"
         );
         if let Ok(out) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .args(["-STA", "-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
             if out.status.success() {
@@ -2166,6 +2174,25 @@ pub(super) fn render_message_body(
                             },
                         ),
                     );
+                    // Subtle corner pill indicating animated GIF media.
+                    if is_gif_message(msg) && !ui.rect_contains_pointer(resp.rect) {
+                        let badge_r = Rect::from_min_size(
+                            Pos2::new(resp.rect.left() + 8.0, resp.rect.bottom() - 26.0),
+                            Vec2::new(34.0, 18.0),
+                        );
+                        ui.painter().rect_filled(
+                            badge_r,
+                            Rounding::same(5.0),
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 195),
+                        );
+                        ui.painter().text(
+                            badge_r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "GIF",
+                            FontId::proportional(10.5),
+                            Color32::WHITE,
+                        );
+                    }
                     // Pointer-in-rect rather than `hovered()`: the save button on top steals
                     // hover, and the dimmed overlay should not flicker off under it.
                     if ui.rect_contains_pointer(resp.rect) {
@@ -4202,7 +4229,28 @@ pub(super) fn photo_open_target(msg: &ChatMessage, thumb_url: &str) -> String {
         .to_string()
 }
 
+pub(super) fn is_gif_message(msg: &ChatMessage) -> bool {
+    msg.kind == crate::message_model::MessageKind::Gif
+        || msg.link_src.as_deref() == Some("Ảnh động GIF")
+        || msg.link_url.as_deref().is_some_and(|u| {
+            let lower = u.to_ascii_lowercase();
+            let path = lower.split('?').next().unwrap_or(&lower);
+            path.ends_with(".gif") || path.contains("/gif/")
+        })
+}
+
 pub(super) fn photo_primary_url(msg: &ChatMessage) -> Option<&str> {
+    // For animated GIFs, `link_thumb` is usually a static JPEG/PNG preview while `link_url`
+    // holds the animated `.gif` stream, so prefer `link_url` first.
+    if is_gif_message(msg) {
+        if let Some(lu) = msg
+            .link_url
+            .as_deref()
+            .filter(|u| !u.is_empty() && (crate::chat::is_zalo_photo_cdn_url(u) || u.starts_with("local://")))
+        {
+            return Some(lu);
+        }
+    }
     if let Some(th) = msg
         .link_thumb
         .as_deref()
@@ -4525,8 +4573,12 @@ pub(super) fn is_zalo_photo_message(msg: &ChatMessage) -> bool {
     // ảnh, kể cả khi link_url lạ/không thuộc allowlist CDN (host mới, renewmedia).
     let trimmed = strip_recall_prefix(&msg.text);
     if msg.link_src.as_deref() == Some("Hình ảnh Zalo")
+        || msg.link_src.as_deref() == Some("Ảnh động GIF")
+        || msg.kind == crate::message_model::MessageKind::Gif
         || trimmed == "[Hình ảnh]"
         || trimmed.starts_with("[Hình ảnh] ")
+        || trimmed == "[Ảnh động GIF]"
+        || trimmed.starts_with("[Ảnh động GIF] ")
     {
         return true;
     }
@@ -4561,7 +4613,7 @@ pub(super) fn is_zalo_photo_message(msg: &ChatMessage) -> bool {
 pub(super) fn extract_photo_user_caption(msg: &ChatMessage) -> Option<&str> {
     let is_valid_caption = |s: &str| -> bool {
         let t = s.trim();
-        if t.is_empty() || t == "[Hình ảnh]" {
+        if t.is_empty() || t == "[Hình ảnh]" || t == "[Ảnh động GIF]" {
             return false;
         }
         let lower = t.to_ascii_lowercase();
@@ -4594,6 +4646,7 @@ pub(super) fn extract_photo_user_caption(msg: &ChatMessage) -> Option<&str> {
     }
     let stripped = trimmed
         .strip_prefix("[Hình ảnh]")
+        .or_else(|| trimmed.strip_prefix("[Ảnh động GIF]"))
         .map(str::trim)
         .unwrap_or(trimmed);
     if is_valid_caption(stripped) {

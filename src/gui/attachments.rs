@@ -599,8 +599,73 @@ pub(super) mod win {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// Show `GetOpenFileNameW` and return the chosen paths; logs dialog errors, empty on cancel.
+    /// Show a Windows native file dialog in an isolated STA PowerShell child process so
+    /// Windows Explorer and third-party shell extensions (ShareX, OneDrive, etc.) can NEVER
+    /// mutate ZBolt's process CWD while browsing folders. Falls back to `GetOpenFileNameW`
+    /// with explicit CWD save/restore only if `powershell.exe` cannot be spawned.
     pub(super) fn open_file_dialog(images_only: bool, multi: bool) -> Vec<PathBuf> {
+        if let Some(paths) = open_file_dialog_out_of_process(images_only, multi) {
+            return paths;
+        }
+        open_file_dialog_legacy_fallback(images_only, multi)
+    }
+
+    fn open_file_dialog_out_of_process(images_only: bool, multi: bool) -> Option<Vec<PathBuf>> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let filter = if images_only {
+            "Image Files (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp)|*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp|All Files (*.*)|*.*"
+        } else {
+            "All Files (*.*)|*.*|Video & Media (*.mp4;*.mov;*.mkv;*.mp3;*.wav)|*.mp4;*.mov;*.mkv;*.mp3;*.wav|Documents (*.pdf;*.zip;*.docx;*.xlsx;*.txt)|*.pdf;*.zip;*.docx;*.xlsx;*.txt"
+        };
+        let title = match (images_only, multi) {
+            (true, _) => "Chọn hình ảnh để gửi qua Zalo (có thể chọn nhiều)",
+            (false, true) => "Chọn tập tin đính kèm để gửi qua Zalo (có thể chọn nhiều)",
+            (false, false) => "Chọn tập tin",
+        };
+        let multi_ps = if multi { "$true" } else { "$false" };
+        let title_esc = title.replace('\'', "''");
+        let filter_esc = filter.replace('\'', "''");
+        let ps = format!(
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+             Add-Type -AssemblyName System.Windows.Forms; \
+             [System.Windows.Forms.Application]::EnableVisualStyles(); \
+             $d = New-Object System.Windows.Forms.OpenFileDialog; \
+             $d.Title = '{title_esc}'; \
+             $d.Filter = '{filter_esc}'; \
+             $d.Multiselect = {multi_ps}; \
+             $d.CheckFileExists = $true; \
+             $d.RestoreDirectory = $true; \
+             $owner = New-Object System.Windows.Forms.Form; \
+             $owner.TopMost = $true; \
+             if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+                 foreach ($f in $d.FileNames) {{ [Console]::Out.WriteLine($f) }} \
+             }}; \
+             $owner.Dispose(); $d.Dispose()"
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-STA", "-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let paths: Vec<PathBuf> = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        Some(paths)
+    }
+
+    /// Fallback to `GetOpenFileNameW` if PowerShell is unavailable, explicitly saving and
+    /// restoring the process CWD because `OFN_NOCHANGEDIR` is ineffective for `GetOpenFileName`.
+    fn open_file_dialog_legacy_fallback(images_only: bool, multi: bool) -> Vec<PathBuf> {
+        let saved_cwd = std::env::current_dir().ok();
         let filter_raw = if images_only {
             "Image Files (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp\0All Files (*.*)\0*.*\0"
         } else {
@@ -651,6 +716,9 @@ pub(super) mod win {
         };
         // SAFETY: every pointer in `ofn` references a buffer that outlives this call.
         let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if let Some(dir) = saved_cwd {
+            let _ = std::env::set_current_dir(dir);
+        }
         if ok == 0 {
             // SAFETY: plain query of the thread-local common dialog error code.
             let code = unsafe { CommDlgExtendedError() };
@@ -665,8 +733,33 @@ pub(super) mod win {
         super::parse_multiselect_buffer(&file_buf)
     }
 
-    /// Show `SHBrowseForFolderW` with COM initialised for this thread; `None` on cancel.
+    /// Show a Windows folder picker in an isolated STA PowerShell child process so browsing
+    /// cannot mutate ZBolt's process CWD. Falls back to `SHBrowseForFolderW` with CWD restore.
     pub(super) fn browse_for_folder() -> Option<PathBuf> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+             Add-Type -AssemblyName System.Windows.Forms; \
+             [System.Windows.Forms.Application]::EnableVisualStyles(); \
+             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+             $d.Description = 'Chọn thư mục để gửi qua Zalo'; \
+             $owner = New-Object System.Windows.Forms.Form; \
+             $owner.TopMost = $true; \
+             if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { \
+                 [Console]::Out.WriteLine($d.SelectedPath) \
+             }; \
+             $owner.Dispose(); $d.Dispose()";
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-STA", "-NoProfile", "-NonInteractive", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return (!s.is_empty()).then(|| PathBuf::from(s));
+            }
+        }
+        let saved_cwd = std::env::current_dir().ok();
         const COINIT_APARTMENTTHREADED: u32 = 0x2;
         const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
         const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
@@ -674,7 +767,7 @@ pub(super) mod win {
 
         // SAFETY: COM is initialised on this blocking worker thread and balanced below;
         // the PIDL is freed with CoTaskMemFree as SHBrowseForFolderW requires.
-        unsafe {
+        let result = unsafe {
             let hr = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
             let com_ready = hr >= 0;
             let title = wide("Chọn thư mục");
@@ -708,7 +801,11 @@ pub(super) mod win {
                 CoUninitialize();
             }
             result
+        };
+        if let Some(dir) = saved_cwd {
+            let _ = std::env::set_current_dir(dir);
         }
+        result
     }
 
     /// Open the Windows clipboard without sleeping on the UI thread.

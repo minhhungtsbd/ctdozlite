@@ -4337,6 +4337,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         ctx_clone.request_repaint();
                                         return;
                                     }
+                                    // Animated GIF path: decode multi-frame GIFs so bubbles and lightbox animate.
+                                    if !key.starts_with("ava_") && is_gif_magic(&bytes) {
+                                        let gif_max_dim = if key.starts_with("hd_") { 720 } else { 360 };
+                                        if let Some(frames) = decode_animated_gif_frames(&bytes, gif_max_dim) {
+                                            if from_network {
+                                                let _ = std::fs::write(&cache_path, &bytes);
+                                            }
+                                            let _ = gui_tx_clone.send(GuiEvent::AnimatedImageReady {
+                                                key,
+                                                frames,
+                                            });
+                                            ctx_clone.request_repaint();
+                                            return;
+                                        }
+                                    }
                                     let decoded = decode_image_with_fallback(&bytes, &url);
                                     let Some((mut dyn_img, transcoded_png)) = decoded else {
                                         if !from_network {
@@ -6527,6 +6542,60 @@ pub(crate) fn target_decode_max_dim(key: &str) -> u32 {
 /// Extract the first video frame via the system `ffmpeg` into a downscaled RGBA thumbnail.
 /// Called on a blocking thread; returns `None` on any failure (no ffmpeg, bad bytes,
 /// decode error) so the caller can keep the fallback card.
+/// True when `bytes` begins with a GIF87a or GIF89a header.
+pub(crate) fn is_gif_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
+}
+
+/// Decode a multi-frame animated GIF into bounded RGBA `ColorImage` frames plus per-frame
+/// display delays (ms). Returns `None` for non-GIFs, static 1-frame GIFs, or decode errors so
+/// the caller falls back to the regular single-frame pipeline.
+pub(crate) fn decode_animated_gif_frames(
+    bytes: &[u8],
+    max_dim: u32,
+) -> Option<Vec<(egui::ColorImage, u32)>> {
+    use image::AnimationDecoder;
+    const MAX_GIF_FRAMES: usize = 90;
+
+    let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let raw_frames = decoder.into_frames().collect_frames().ok()?;
+    if raw_frames.len() <= 1 {
+        return None;
+    }
+    let step = raw_frames.len().div_ceil(MAX_GIF_FRAMES).max(1);
+    let mut out = Vec::with_capacity(raw_frames.len().min(MAX_GIF_FRAMES));
+    let mut acc_delay_ms = 0u32;
+    for (idx, frame) in raw_frames.into_iter().enumerate() {
+        let (num, den) = frame.delay().numer_denom_ms();
+        let raw_ms = if den == 0 { 0 } else { num / den };
+        let frame_ms = if raw_ms < 20 { 100 } else { raw_ms.min(2000) };
+        acc_delay_ms = acc_delay_ms.saturating_add(frame_ms);
+        if idx % step != 0 {
+            continue;
+        }
+        let delay_ms = acc_delay_ms.clamp(20, 2000);
+        acc_delay_ms = 0;
+
+        let rgba = frame.into_buffer();
+        let (w, h) = (rgba.width(), rgba.height());
+        let scaled = if w > max_dim || h > max_dim {
+            let scale = (max_dim as f32 / w.max(1) as f32).min(max_dim as f32 / h.max(1) as f32);
+            let nw = ((w as f32 * scale).round() as u32).max(1);
+            let nh = ((h as f32 * scale).round() as u32).max(1);
+            image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle)
+        } else {
+            rgba
+        };
+        let size = [scaled.width() as usize, scaled.height() as usize];
+        let color_img = egui::ColorImage::from_rgba_unmultiplied(size, scaled.as_raw());
+        out.push((color_img, delay_ms));
+    }
+    if out.len() <= 1 {
+        return None;
+    }
+    Some(out)
+}
+
 /// Decode an image in memory using `image::load_from_memory` (PNG/JPEG/GIF/WebP/BMP/ICO/TIFF/QOI/PNM),
 /// then extension-hinted `load_from_memory_with_format` (e.g. TGA), falling back to `ffmpeg` pipe
 /// transcoding (e.g. AVIF/HEIC/JXL) when available.

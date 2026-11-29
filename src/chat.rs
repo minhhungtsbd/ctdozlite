@@ -2915,10 +2915,8 @@ pub async fn send_attachment_in_layout(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let is_image = matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
-    );
+    let is_gif = ext == "gif";
+    let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp");
     let is_video = matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v");
 
     let file_host = if s.domains.file.is_empty() {
@@ -2939,6 +2937,146 @@ pub async fn send_attachment_in_layout(
     let chunk_size: usize = 1_048_576; // 1 MiB chunks
     let total_chunks = file_bytes.len().div_ceil(chunk_size).max(1);
     let target_type = if is_group { 11 } else { 2 };
+
+    if is_gif {
+        let (width, height, thumb_png) = if let Ok(img) = image::load_from_memory(&file_bytes) {
+            let (w, h) = (img.width().max(1), img.height().max(1));
+            let mut png_buf = Vec::new();
+            let encoded = img
+                .write_to(
+                    &mut std::io::Cursor::new(&mut png_buf),
+                    image::ImageFormat::Png,
+                )
+                .is_ok()
+                && !png_buf.is_empty();
+            (w, h, if encoded { png_buf } else { file_bytes.clone() })
+        } else {
+            (320, 320, file_bytes.clone())
+        };
+
+        // Step 1: Upload static PNG thumbnail via `/api/message/upthumb` (always DM path even for groups).
+        let thumb_client_id = next_client_message_id();
+        let mut upthumb_obj = serde_json::Map::new();
+        upthumb_obj.insert("clientId".into(), json!(thumb_client_id));
+        upthumb_obj.insert("imei".into(), json!(s.imei));
+        let upthumb_params = s.encoded_params(&Value::Object(upthumb_obj))?;
+        let upthumb_url = format!(
+            "{file_host}/api/message/upthumb?{}&params={upthumb_params}",
+            s.common_params()
+        );
+        let upthumb_raw = s
+            .post_multipart(&upthumb_url, "fileContent", "blob", "image/png", &thumb_png)
+            .await?;
+        let upthumb_dec = s.maybe_decrypt(upthumb_raw, s.session_key_bytes()).await;
+        let upthumb_data = upthumb_dec.get("data").unwrap_or(&upthumb_dec);
+        let uploaded_thumb_url =
+            pick_str(upthumb_data, &["url", "hdUrl", "thumbUrl"]).unwrap_or_default();
+
+        // Step 2: Upload and send the animated GIF via `/api/message/gif` or `/api/group/gif`.
+        let checksum = md5_hex_bytes(&file_bytes);
+        let gif_ep = if is_group {
+            "/api/group/gif"
+        } else {
+            "/api/message/gif"
+        };
+        let mut gif_obj = serde_json::Map::new();
+        gif_obj.insert("clientId".into(), json!(client_id.to_string()));
+        gif_obj.insert("fileName".into(), json!(file_name));
+        gif_obj.insert("totalSize".into(), json!(total_size));
+        gif_obj.insert("width".into(), json!(width));
+        gif_obj.insert("height".into(), json!(height));
+        gif_obj.insert("msg".into(), json!(caption));
+        gif_obj.insert("type".into(), json!(1));
+        gif_obj.insert("ttl".into(), json!(0));
+        gif_obj.insert("thumb".into(), json!(uploaded_thumb_url));
+        gif_obj.insert("checksum".into(), json!(checksum));
+        gif_obj.insert("totalChunk".into(), json!(1));
+        gif_obj.insert("chunkId".into(), json!(1));
+        if is_group {
+            gif_obj.insert("grid".into(), json!(clean_target));
+            gif_obj.insert("visibility".into(), json!(0));
+        } else {
+            gif_obj.insert("toid".into(), json!(clean_target));
+        }
+        let gif_params = s.encoded_params(&Value::Object(gif_obj))?;
+        let gif_url = format!(
+            "{file_host}{gif_ep}?{}&nretry=0&params={gif_params}&type=1",
+            s.common_params()
+        );
+        let gif_raw = s
+            .post_multipart(
+                &gif_url,
+                "chunkContent",
+                &file_name,
+                "application/octet-stream",
+                &file_bytes,
+            )
+            .await?;
+        let send_resp = s.maybe_decrypt(gif_raw, s.session_key_bytes()).await;
+
+        if let Some(code) = send_resp.get("error_code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = send_resp
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                return Err(crate::session::SessionError::new(code, msg).into());
+            }
+        }
+
+        let resp_data = send_resp.get("data").unwrap_or(&send_resp);
+        let msg_id =
+            pick_str(resp_data, &["msgId"]).unwrap_or_else(|| format!("out_{client_id}"));
+        let remote_gif_url = pick_str(resp_data, &["href", "url", "gifUrl", "normalUrl"]);
+        let final_url = remote_gif_url
+            .unwrap_or_else(|| format!("local://{}", file_path.display()));
+        let final_thumb = if !uploaded_thumb_url.is_empty() {
+            uploaded_thumb_url
+        } else {
+            final_url.clone()
+        };
+        // Pre-populate the media cache with the original animated GIF bytes so the GUI animates
+        // it immediately without waiting for a CDN round-trip.
+        let cache_dir = crate::account_manager::ensure_media_cache_dir();
+        for u in [&final_url, &final_thumb] {
+            let ck = format!("thumb_{}", crate::crypto::md5_hex(u));
+            let _ = std::fs::write(cache_dir.join(format!("{ck}.png")), &file_bytes);
+        }
+
+        let now_str = crate::ui::clock();
+        let display_text = if !caption.trim().is_empty() {
+            caption.trim().to_string()
+        } else {
+            "[Ảnh động GIF]".to_string()
+        };
+        let clean_title = format!(
+            "{file_name} ({width}×{height} · {})",
+            format_file_size(total_size)
+        );
+        let cm = ChatMessage {
+            id: msg_id,
+            client_message_id: client_id.to_string(),
+            sender: "Tôi".into(),
+            text: display_text,
+            time: now_str,
+            is_outgoing: true,
+            ts: client_id as i64,
+            kind: crate::message_model::MessageKind::Gif,
+            delivery: crate::message_model::DeliveryState::ServerAccepted,
+            link_url: Some(final_url),
+            link_title: Some(clean_title),
+            link_desc: if caption.trim().is_empty() {
+                None
+            } else {
+                Some(caption.trim().to_string())
+            },
+            link_thumb: Some(final_thumb),
+            link_src: Some("Ảnh động GIF".into()),
+            media_size: Some([width, height]).filter(|&[w, h]| w > 0 && h > 0),
+            ..Default::default()
+        };
+        return Ok((send_resp, cm));
+    }
 
     if is_image {
         let (width, height) = image::load_from_memory(&file_bytes)
