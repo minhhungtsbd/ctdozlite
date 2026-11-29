@@ -1083,16 +1083,17 @@ impl ZaloGuiApp {
             ctx.request_repaint_after(Duration::from_millis(200));
             1.0
         };
-        let toast_w = (screen.width() - 28.0).clamp(180.0, 340.0);
-        let slide_y = (1.0 - slide) * 14.0;
-        // The button row makes the toast taller; lift it so it stays on screen.
-        let bottom_gap = if reveal_path.is_some() { 92.0 } else { 54.0 };
+        let toast_w = (screen.width() - 28.0).clamp(180.0, 350.0);
+        let slide_y = -(1.0 - slide) * 10.0;
+        // Anchor top-right below the titlebar & chat header so toasts never cover the Send
+        // button or an expanded attachment strip above the composer.
+        let top_gap = 94.0_f32;
         let mut reveal_clicked = false;
         let area = egui::Area::new(Id::new("floating_toast_notice"))
             .order(egui::Order::Tooltip)
             .fixed_pos(Pos2::new(
-                (screen.right() - toast_w - 14.0).max(screen.left() + 14.0),
-                (screen.bottom() - bottom_gap + slide_y).max(screen.top() + 14.0),
+                (screen.right() - toast_w - 16.0).max(screen.left() + 14.0),
+                (screen.top() + top_gap + slide_y).max(screen.top() + 14.0),
             ))
             .interactable(reveal_path.is_some())
             .show(ctx, |ui| {

@@ -151,51 +151,55 @@ impl ThemePalette {
     }
 
     /// Classic official Zalo PC Light palette: signature `#0091FF` left rail, pure white sidebar,
-    /// soft blue-gray chat canvas `#E2E9F1`, `#E5EFFF` outgoing bubbles, and crisp 8px corners.
+    /// soft blue-gray chat canvas `#EBEEF2`, `#E5EFFF` outgoing bubbles, and crisp 8px corners.
     pub(super) fn zalo_pc_light() -> Self {
         Self {
             is_zalo_pc: true,
             nav_rail_bg: Color32::from_rgb(0, 145, 255),      // #0091FF classic Zalo PC rail
-            nav_rail_fg: Color32::from_rgba_unmultiplied(255, 255, 255, 215),
+            nav_rail_fg: Color32::from_rgba_unmultiplied(255, 255, 255, 220),
             nav_rail_active_fg: Color32::WHITE,
             nav_rail_active_bg: Color32::from_rgb(0, 110, 220),
             nav_rail_hover_bg: Color32::from_rgb(0, 128, 235),
-            bubble_rounding: 8.0,
+            bubble_rounding: 9.0,
             bg_app: Color32::WHITE,
             bg_sidebar: Color32::WHITE,
-            bg_chat_canvas: Color32::from_rgb(226, 233, 241), // #E2E9F1
+            bg_chat_canvas: Color32::from_rgb(235, 238, 242), // #EBEEF2 authentic Zalo PC canvas
             bg_elevated: Color32::WHITE,
-            bg_hover: Color32::from_rgb(243, 245, 246),       // #F3F5F6
+            bg_hover: Color32::from_rgb(243, 245, 247),       // #F3F5F7
             bg_selected: Color32::from_rgb(229, 239, 255),    // #E5EFFF
             bg_input: Color32::WHITE,
-            bg_input_track: Color32::from_rgb(234, 237, 240),
-            border: Color32::from_rgb(214, 219, 224),         // #D6DBE0
+            bg_input_track: Color32::from_rgb(236, 239, 243),
+            border: Color32::from_rgb(221, 226, 232),         // #DDE2E8 subtle hairline
             primary: Color32::from_rgb(0, 104, 255),          // #0068FF
             primary_hover: Color32::from_rgb(0, 85, 212),
             bubble_out_bg: Color32::from_rgb(229, 239, 255),  // #E5EFFF
             bubble_in_bg: Color32::WHITE,
-            bubble_in_border: Color32::from_rgb(218, 224, 232),
+            bubble_in_border: Color32::from_rgb(225, 230, 236),
             ..Self::light()
         }
     }
 
-    /// Classic official Zalo PC Dark palette: deep Zalo navy rail, crisp contrast, 8px corners.
+    /// Classic official Zalo PC Dark palette: deep Zalo navy rail, calm canvas, crisp contrast.
     pub(super) fn zalo_pc_dark() -> Self {
         Self {
             is_zalo_pc: true,
-            nav_rail_bg: Color32::from_rgb(22, 42, 68),       // #162A44 Zalo dark blue rail
+            nav_rail_bg: Color32::from_rgb(19, 38, 64),       // #132640 Zalo dark blue rail
             nav_rail_fg: Color32::from_rgb(186, 206, 230),
             nav_rail_active_fg: Color32::WHITE,
             nav_rail_active_bg: Color32::from_rgb(0, 104, 255),
-            nav_rail_hover_bg: Color32::from_rgb(30, 56, 90),
-            bubble_rounding: 8.0,
-            bg_app: Color32::from_rgb(30, 34, 40),
-            bg_sidebar: Color32::from_rgb(30, 34, 40),
-            bg_chat_canvas: Color32::from_rgb(22, 25, 30),
-            bg_elevated: Color32::from_rgb(38, 43, 50),
-            bg_selected: Color32::from_rgb(26, 56, 96),
-            bubble_out_bg: Color32::from_rgb(26, 61, 110),    // #1A3D6E
-            bubble_in_bg: Color32::from_rgb(38, 43, 50),
+            nav_rail_hover_bg: Color32::from_rgb(28, 54, 88),
+            bubble_rounding: 9.0,
+            bg_app: Color32::from_rgb(27, 31, 39),            // #1B1F27
+            bg_sidebar: Color32::from_rgb(27, 31, 39),        // #1B1F27
+            bg_chat_canvas: Color32::from_rgb(20, 23, 29),    // #14171D calm dark canvas
+            bg_elevated: Color32::from_rgb(35, 40, 51),       // #232833
+            bg_hover: Color32::from_rgb(41, 47, 59),
+            bg_selected: Color32::from_rgb(26, 54, 92),
+            bg_input: Color32::from_rgb(27, 31, 39),
+            border: Color32::from_rgb(42, 48, 61),            // #2A303D softer divider
+            bubble_out_bg: Color32::from_rgb(29, 78, 137),    // #1D4E89 rich Zalo dark blue
+            bubble_in_bg: Color32::from_rgb(35, 40, 51),      // #232833
+            bubble_in_border: Color32::from_rgb(46, 53, 68),
             ..Self::dark()
         }
     }
@@ -263,7 +267,10 @@ impl ThemePalette {
         } else {
             0.0
         };
-        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(13.5));
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::proportional(if self.is_zalo_pc { 14.0 } else { 13.5 }),
+        );
         style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
         style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
         style.visuals = visuals;

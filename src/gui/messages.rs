@@ -586,48 +586,83 @@ pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
         }
     }
 }
+/// Minimum interval (ms) between accepted clipboard paste triggers so Windows `GetAsyncKeyState`
+/// and the queued `egui`/`winit` `Key::V` / `Event::Paste` on the following frame never fire
+/// twice for a single `Ctrl+V` press.
+const CLIPBOARD_PASTE_DEBOUNCE_MS: u64 = 250;
+
+/// Debounce clipboard paste triggers against `last_trigger_ms`, returning `true` at most once
+/// per [`CLIPBOARD_PASTE_DEBOUNCE_MS`] window.
+pub(crate) fn should_accept_clipboard_paste(
+    raw_trigger: bool,
+    now_ms: u64,
+    last_trigger_ms: &std::sync::atomic::AtomicU64,
+) -> bool {
+    if !raw_trigger {
+        return false;
+    }
+    let prev = last_trigger_ms.load(std::sync::atomic::Ordering::SeqCst);
+    if prev != 0 && now_ms.saturating_sub(prev) < CLIPBOARD_PASTE_DEBOUNCE_MS {
+        return false;
+    }
+    last_trigger_ms.store(now_ms.max(1), std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
 /// Detect `Ctrl+V` or `Shift+Insert` reliably on Windows even when `egui-winit` swallows `Key::V`
 /// because the system clipboard contains an image instead of UTF-8 text.
 pub(super) fn is_clipboard_paste_triggered(ctx: &egui::Context) -> bool {
+    static LAST_PASTE_TRIGGER_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
     let egui_paste = ctx.input(|i| {
         (i.modifiers.ctrl && i.key_pressed(Key::V))
             || (i.modifiers.shift && i.key_pressed(Key::Insert))
             || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
     });
 
-    #[cfg(target_os = "windows")]
-    {
-        #[link(name = "user32")]
-        extern "system" {
-            fn GetAsyncKeyState(v_key: i32) -> i16;
-        }
-        static WAS_PASTE_DOWN: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
+    let raw_trigger = {
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetAsyncKeyState(v_key: i32) -> i16;
+            }
+            static WAS_PASTE_DOWN: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
 
-        let is_focused = ctx.input(|i| i.focused);
-        if !is_focused {
-            WAS_PASTE_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
-            return egui_paste;
+            let is_focused = ctx.input(|i| i.focused);
+            if !is_focused {
+                WAS_PASTE_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+                egui_paste
+            } else {
+                let (win32_down, modifier_held) = unsafe {
+                    let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0; // VK_CONTROL
+                    let v_key = (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0; // 'V'
+                    let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0; // VK_SHIFT
+                    let ins = (GetAsyncKeyState(0x2D) as u16 & 0x8000) != 0; // VK_INSERT
+                    ((ctrl && v_key) || (shift && ins), ctrl || shift)
+                };
+                if modifier_held {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
+                let prev = WAS_PASTE_DOWN.swap(win32_down, std::sync::atomic::Ordering::SeqCst);
+                let edge_triggered = win32_down && !prev;
+                egui_paste || edge_triggered
+            }
         }
-        let (win32_down, modifier_held) = unsafe {
-            let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0; // VK_CONTROL
-            let v_key = (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0; // 'V'
-            let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0; // VK_SHIFT
-            let ins = (GetAsyncKeyState(0x2D) as u16 & 0x8000) != 0; // VK_INSERT
-            ((ctrl && v_key) || (shift && ins), ctrl || shift)
-        };
-        if modifier_held {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
-        let prev = WAS_PASTE_DOWN.swap(win32_down, std::sync::atomic::Ordering::SeqCst);
-        let edge_triggered = win32_down && !prev;
-        return egui_paste || edge_triggered;
-    }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        egui_paste
-    }
+        #[cfg(not(target_os = "windows"))]
+        {
+            egui_paste
+        }
+    };
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
+    should_accept_clipboard_paste(raw_trigger, now_ms, &LAST_PASTE_TRIGGER_MS)
 }
 
 pub(super) fn finalize_clipboard_rgba_image(
@@ -1826,8 +1861,9 @@ pub(super) fn render_chat_markdown_block_opts(
     enabled: bool,
     zalo_bold: bool,
 ) {
+    let body_sz = if pal.is_zalo_pc { 14.5 } else { 14.0 };
     if !enabled {
-        ui.add(egui::Label::new(RichText::new(raw).size(14.0).color(text_col)).wrap());
+        ui.add(egui::Label::new(RichText::new(raw).size(body_sz).color(text_col)).wrap());
         return;
     }
     for block in split_md_blocks(raw) {
@@ -1853,14 +1889,14 @@ pub(super) fn render_chat_markdown_block_opts(
                     } else if let Some((num, indent, body)) = parse_ordered_item(trimmed) {
                         ui.horizontal(|ui| {
                             ui.add_space(indent as f32 * 4.0);
-                            ui.label(RichText::new(format!("{num}.")).size(14.0).color(text_col));
-                            render_markdown_inline_rich_opts(ui, &body, 14.0, text_col, pal, zalo_bold);
+                            ui.label(RichText::new(format!("{num}.")).size(body_sz).color(text_col));
+                            render_markdown_inline_rich_opts(ui, &body, body_sz, text_col, pal, zalo_bold);
                         });
                     } else if let Some(bullet) = t_start.strip_prefix("- ").or_else(|| t_start.strip_prefix("* ")) {
                         let bullet_line = format!("• {bullet}");
-                        render_markdown_inline_rich_opts(ui, &bullet_line, 14.0, text_col, pal, zalo_bold);
+                        render_markdown_inline_rich_opts(ui, &bullet_line, body_sz, text_col, pal, zalo_bold);
                     } else {
-                        render_markdown_inline_rich_opts(ui, trimmed, 14.0, text_col, pal, zalo_bold);
+                        render_markdown_inline_rich_opts(ui, trimmed, body_sz, text_col, pal, zalo_bold);
                     }
                 }
             }
@@ -4349,7 +4385,7 @@ pub(crate) fn album_run_lengths(msgs: &[&ChatMessage]) -> Vec<usize> {
 /// to click.
 pub fn photo_display_size(src: Vec2, max_text_width: f32) -> Vec2 {
     let max_w = max_text_width
-        .min(360.0)
+        .min(420.0)
         .max(110.0_f32.min(max_text_width.max(1.0)));
     let max_h = 340.0_f32;
     let (w, h) = (src.x.max(1.0), src.y.max(1.0));
@@ -4745,7 +4781,7 @@ pub(super) fn render_chat_bubble(
     md: MdOptions,
 ) -> Option<BubbleAction> {
     let avail_w = (ui.available_width() - 8.0).max(140.0);
-    let max_bubble_width = (avail_w * 0.72).clamp(140.0, 520.0).min(avail_w);
+    let max_bubble_width = (avail_w * 0.72).clamp(140.0, if pal.is_zalo_pc { 580.0 } else { 520.0 }).min(avail_w);
     let max_text_width = (max_bubble_width - 24.0).max(90.0);
     // Tin đã biến mất: vô hiệu mọi media/link card — chỉ render text hệ thống.
     let vanished = msg.text.trim() == crate::chat::VANISH_EXPIRED_TEXT;
@@ -5082,6 +5118,8 @@ pub(super) fn render_chat_bubble(
     };
     let v_margin = if has_sticker || is_frameless_photo {
         2.0_f32
+    } else if pal.is_zalo_pc {
+        8.5_f32
     } else {
         10.0_f32
     };
@@ -5183,19 +5221,18 @@ pub(super) fn render_chat_bubble(
                                 );
                             }
                             render_translation(ui, msg, pal);
-                            if let Some(act) = render_reactions(ui, msg, pal, emoji_textures) {
-                                reaction_action = Some(act);
-                            }
                             let is_pending_or_failed = matches!(
                                 msg.delivery,
                                 crate::message_model::DeliveryState::Pending
                                     | crate::message_model::DeliveryState::Failed
                             );
-                            if (show_timestamp || is_pending_or_failed)
+                            let show_out_meta = (show_timestamp || is_pending_or_failed)
                                 && !has_sticker
-                                && !is_frameless_photo
-                            {
-                                ui.add_space(if has_interactive_card { 8.0 } else { 3.5 });
+                                && !is_frameless_photo;
+                            let has_out_react = !msg.reactions.is_empty()
+                                || !msg.reaction_summaries.is_empty()
+                                || msg.is_starred;
+                            let render_out_status = |ui: &mut egui::Ui| {
                                 let (status_str, status_col) = match msg.delivery {
                                     crate::message_model::DeliveryState::Pending => (
                                         format!("{} · Đang gửi…", msg.time),
@@ -5213,8 +5250,6 @@ pub(super) fn render_chat_bubble(
                                     }
                                     _ => (msg.time.clone(), pal.bubble_out_meta),
                                 };
-                                // Nhãn "(đã sửa)": tooltip liệt kê bản cũ; click handled
-                                // qua menu "Xem lịch sử sửa" (BubbleAction::ShowEditHistory).
                                 let status_str = if msg.edited {
                                     format!("{status_str} · (đã sửa)")
                                 } else {
@@ -5228,6 +5263,24 @@ pub(super) fn render_chat_bubble(
                                 } else {
                                     ""
                                 });
+                            };
+                            if pal.is_zalo_pc && show_out_meta && has_out_react {
+                                ui.add_space(if has_interactive_card { 6.0 } else { 3.0 });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    render_out_status(ui);
+                                    if let Some(act) = render_reactions_inline(ui, msg, pal, emoji_textures) {
+                                        reaction_action = Some(act);
+                                    }
+                                });
+                            } else {
+                                if let Some(act) = render_reactions(ui, msg, pal, emoji_textures) {
+                                    reaction_action = Some(act);
+                                }
+                                if show_out_meta {
+                                    ui.add_space(if has_interactive_card { 8.0 } else { 3.5 });
+                                    render_out_status(ui);
+                                }
                             }
                             if !vanished {
                                 if let Some(badge) = vanish_badge_label(vanish_remain) {
@@ -5337,6 +5390,8 @@ pub(super) fn render_chat_bubble(
                     Color32::from_rgb(34, 197, 94).linear_multiply(0.55)
                 };
                 Stroke::new(1.2_f32, border_col)
+            } else if pal.is_zalo_pc && pal.is_dark {
+                Stroke::NONE
             } else {
                 Stroke::new(1.0_f32, pal.bubble_in_border)
             };
@@ -5405,21 +5460,44 @@ pub(super) fn render_chat_bubble(
                                 );
                             }
                             render_translation(ui, msg, pal);
-                            if let Some(act) = render_reactions(ui, msg, pal, emoji_textures) {
-                                reaction_action = Some(act);
-                            }
-                            if show_timestamp && !has_sticker && !is_frameless_photo {
-                                ui.add_space(if has_interactive_card { 8.0 } else { 3.5 });
-                                let ts = if msg.edited {
-                                    format!("{} · (đã sửa)", msg.time)
-                                } else {
-                                    msg.time.clone()
-                                };
-                                ui.label(
-                                    RichText::new(ts)
-                                        .color(pal.bubble_in_meta)
-                                        .size(11.0),
-                                );
+                            let has_in_react = !msg.reactions.is_empty()
+                                || !msg.reaction_summaries.is_empty()
+                                || msg.is_starred;
+                            if pal.is_zalo_pc && show_timestamp && !has_sticker && !is_frameless_photo && has_in_react {
+                                ui.add_space(if has_interactive_card { 6.0 } else { 3.0 });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let ts = if msg.edited {
+                                        format!("{} · (đã sửa)", msg.time)
+                                    } else {
+                                        msg.time.clone()
+                                    };
+                                    ui.label(
+                                        RichText::new(ts)
+                                            .color(pal.bubble_in_meta)
+                                            .size(11.0),
+                                    );
+                                    if let Some(act) = render_reactions_inline(ui, msg, pal, emoji_textures) {
+                                        reaction_action = Some(act);
+                                    }
+                                });
+                            } else {
+                                if let Some(act) = render_reactions(ui, msg, pal, emoji_textures) {
+                                    reaction_action = Some(act);
+                                }
+                                if show_timestamp && !has_sticker && !is_frameless_photo {
+                                    ui.add_space(if has_interactive_card { 8.0 } else { 3.5 });
+                                    let ts = if msg.edited {
+                                        format!("{} · (đã sửa)", msg.time)
+                                    } else {
+                                        msg.time.clone()
+                                    };
+                                    ui.label(
+                                        RichText::new(ts)
+                                            .color(pal.bubble_in_meta)
+                                            .size(11.0),
+                                    );
+                                }
                             }
                             if !vanished {
                                 if let Some(badge) = vanish_badge_label(vanish_remain) {
@@ -6842,9 +6920,25 @@ pub(super) fn render_reactions(
         return None;
     }
 
-    // Clicking the summary pill opens the "who reacted" dialog.
-    let mut action: Option<BubbleAction> = None;
     ui.add_space(3.0);
+    render_reactions_inline(ui, msg, pal, emoji_textures)
+}
+
+/// Compact inline reaction pills without extra top spacing, used alongside the timestamp row
+/// in pure Zalo PC mode to keep short reacted bubbles sleek.
+fn render_reactions_inline(
+    ui: &mut egui::Ui,
+    msg: &ChatMessage,
+    pal: &ThemePalette,
+    emoji_textures: &HashMap<String, TextureHandle>,
+) -> Option<BubbleAction> {
+    let has_pin = false;
+    let has_star = msg.is_starred;
+    let has_react = !msg.reactions.is_empty() || !msg.reaction_summaries.is_empty();
+    if !has_pin && !has_star && !has_react {
+        return None;
+    }
+    let mut action: Option<BubbleAction> = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
 

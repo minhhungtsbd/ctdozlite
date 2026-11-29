@@ -269,7 +269,7 @@ impl ZaloGuiApp {
             self.last_sidebar_rail = sidebar_is_rail;
             ctx.request_repaint();
         }
-        let left_rail_w = if is_narrow_w { 52.0 } else { 62.0 };
+        let left_rail_w = if is_narrow_w { 52.0 } else if pal.is_zalo_pc { 56.0 } else { 62.0 };
 
         egui::SidePanel::left("left_nav_rail")
             .resizable(false)
@@ -714,6 +714,10 @@ impl ZaloGuiApp {
         // 2. CONVERSATION LIST SIDEBAR (Responsive width, auto-adapts on resize)
         let (sidebar_id, sidebar_min_w, sidebar_max_w) = if sidebar_is_rail {
             ("conversation_sidebar_narrow", 68.0_f32, 68.0_f32)
+        } else if pal.is_zalo_pc {
+            let min_w = (screen_w * 0.20).clamp(216.0, 248.0);
+            let max_w = (screen_w - left_rail_w - 360.0).clamp(min_w, 420.0);
+            ("conversation_sidebar", min_w, max_w)
         } else {
             let min_w = (screen_w * 0.28).clamp(200.0, 240.0);
             let max_w = (screen_w - left_rail_w - 320.0).clamp(min_w, 420.0);
@@ -722,6 +726,8 @@ impl ZaloGuiApp {
         let sidebar_safe_max_w = sidebar_max_w.max(sidebar_min_w);
         let sidebar_default_w = if sidebar_is_rail {
             68.0_f32
+        } else if pal.is_zalo_pc {
+            (screen_w * 0.22).clamp(sidebar_min_w, 276.0_f32.min(sidebar_safe_max_w))
         } else {
             (screen_w * 0.30).clamp(sidebar_min_w, sidebar_safe_max_w)
         };
@@ -8921,21 +8927,34 @@ impl ZaloGuiApp {
                                 }
                             });
 
-                            ui.add_space(8.0);
+                            ui.add_space(if pal.is_zalo_pc { 4.0 } else { 8.0 });
 
                             // Row 2: Full-width Input Box + Right-locked Send Button
+                            // Pure Zalo PC style uses a clean seamless input area with a subtle hairline
+                            // instead of a heavy glowing focus frame.
                             egui::Frame::none()
-                                .fill(pal.bg_input)
-                                .rounding(Rounding::same(10.0))
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if composer_has_focus {
-                                        pal.primary
-                                    } else {
-                                        pal.border
-                                    },
-                                ))
-                                .inner_margin(Margin::symmetric(12.0, 5.0))
+                                .fill(if pal.is_zalo_pc { Color32::TRANSPARENT } else { pal.bg_input })
+                                .rounding(Rounding::same(if pal.is_zalo_pc { 6.0 } else { 10.0 }))
+                                .stroke(if pal.is_zalo_pc {
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if composer_has_focus {
+                                            pal.primary.linear_multiply(0.45)
+                                        } else {
+                                            pal.border.linear_multiply(0.55)
+                                        },
+                                    )
+                                } else {
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if composer_has_focus {
+                                            pal.primary
+                                        } else {
+                                            pal.border
+                                        },
+                                    )
+                                })
+                                .inner_margin(Margin::symmetric(if pal.is_zalo_pc { 8.0 } else { 12.0 }, if pal.is_zalo_pc { 3.0 } else { 5.0 }))
                                 .show(ui, |ui| {
                                     let row_inner_w = (comp_inner_w - 24.0).max(110.0);
                                     ui.set_width(row_inner_w);
@@ -9082,7 +9101,7 @@ impl ZaloGuiApp {
                                                     };
                                                     ui.painter().rect_filled(
                                                         send_rect,
-                                                        Rounding::same(16.0),
+                                                        Rounding::same(if pal.is_zalo_pc { 8.0 } else { 16.0 }),
                                                         send_bg,
                                                     );
                                                     if !is_narrow_w {

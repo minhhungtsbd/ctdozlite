@@ -8189,6 +8189,21 @@ mod zbolt_settings_tests {
         assert!(!super::worker::is_gif_magic(b"\x89PNG\r\n\x1a\n"));
         assert!(super::worker::is_gif_magic(b"GIF89a\x01\x00"));
     }
+
+    #[test]
+    fn clipboard_paste_debounce_suppresses_duplicate_frame_trigger() {
+        let last = std::sync::atomic::AtomicU64::new(0);
+        // Frame N: GetAsyncKeyState edge trigger fires -> accepted
+        assert!(super::messages::should_accept_clipboard_paste(true, 10_000, &last));
+        // Frame N+1 (16ms later): egui/winit Key::V / Event::Paste arrives -> suppressed
+        assert!(!super::messages::should_accept_clipboard_paste(true, 10_016, &last));
+        // Still within 250ms window -> suppressed
+        assert!(!super::messages::should_accept_clipboard_paste(true, 10_200, &last));
+        // False trigger never advances or returns true
+        assert!(!super::messages::should_accept_clipboard_paste(false, 10_500, &last));
+        // Next intentional Ctrl+V after cooldown -> accepted
+        assert!(super::messages::should_accept_clipboard_paste(true, 10_300, &last));
+    }
     #[test]
     fn app_settings_zalo_pc_style_and_recent_icons() {
         let mut settings = super::AppSettings::default();
