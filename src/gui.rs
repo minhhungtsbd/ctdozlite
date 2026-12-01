@@ -8521,6 +8521,57 @@ mod zbolt_settings_tests {
         // Next intentional Ctrl+V after cooldown -> accepted
         assert!(super::messages::should_accept_clipboard_paste(true, 10_300, &last));
     }
+
+    #[test]
+    fn split_copyable_numbers_extracts_ipv4_ports_phones_and_otps_cleanly() {
+        use super::messages::{split_copyable_numbers, CopyableSpan};
+
+        let extract = |s: &str| -> Vec<(String, String)> {
+            split_copyable_numbers(s)
+                .into_iter()
+                .filter_map(|sp| match sp {
+                    CopyableSpan::Copyable { display, value } => Some((display.to_string(), value)),
+                    CopyableSpan::Text(_) => None,
+                })
+                .collect()
+        };
+
+        // Proxy lines from real chat: extract IPv4 + port, ignore digits embedded inside passwords
+        assert_eq!(
+            extract("160.30.138.104:17447:wQI6TBIV:vge85gOA061w"),
+            vec![
+                ("160.30.138.104".into(), "160.30.138.104".into()),
+                ("17447".into(), "17447".into()),
+            ]
+        );
+        assert_eq!(
+            extract("103.72.62.151:24780:oVoKMLNc:VqYzYIBmhRgJ"),
+            vec![
+                ("103.72.62.151".into(), "103.72.62.151".into()),
+                ("24780".into(), "24780".into()),
+            ]
+        );
+
+        // Vietnamese phone numbers, bank accounts, and OTP codes
+        assert_eq!(
+            extract("Gọi 0912.345.678 hoặc +84 987 654 321"),
+            vec![
+                ("0912.345.678".into(), "0912345678".into()),
+                ("+84 987 654 321".into(), "+84987654321".into()),
+            ]
+        );
+        assert_eq!(
+            extract("STK 19034567890123 - OTP: 482910"),
+            vec![
+                ("19034567890123".into(), "19034567890123".into()),
+                ("482910".into(), "482910".into()),
+            ]
+        );
+
+        // Non-copyable tokens stay plain text
+        assert!(extract("a ơi check e 2ip này lúc 20:45 ngày 01/12/2026").is_empty());
+        assert!(extract("999.999.999.999").is_empty());
+    }
     #[test]
     fn app_settings_zalo_pc_style_and_recent_icons() {
         let mut settings = super::AppSettings::default();

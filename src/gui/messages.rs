@@ -1769,6 +1769,225 @@ fn is_all_mention(mention_with_at: &str) -> bool {
     )
 }
 
+/// Click action triggered on an interactive span inside a chat message body.
+pub(super) enum InlineClick {
+    Mention(String),
+    CopyNumber(String),
+}
+
+impl InlineClick {
+    fn into_bubble_action(self) -> BubbleAction {
+        match self {
+            Self::Mention(name) => BubbleAction::OpenMentionProfile { name },
+            Self::CopyNumber(val) => BubbleAction::CopyText(val),
+        }
+    }
+}
+
+/// Segment produced when scanning plain text for click-to-copy numbers (IPv4, ports, phones,
+/// bank accounts, OTP codes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CopyableSpan<'a> {
+    Text(&'a str),
+    Copyable { display: &'a str, value: String },
+}
+
+fn is_token_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn try_match_ipv4(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    for part in 0..4 {
+        let d_start = i;
+        let mut val: u16 = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() && (i - d_start) < 3 {
+            val = val * 10 + (bytes[i] - b'0') as u16;
+            i += 1;
+        }
+        let d_len = i - d_start;
+        if d_len == 0 || val > 255 {
+            return None;
+        }
+        if part < 3 {
+            if i >= bytes.len() || bytes[i] != b'.' {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    if i < bytes.len() && (is_token_word_byte(bytes[i]) || bytes[i] == b'.') {
+        return None;
+    }
+    Some(i)
+}
+
+fn try_match_formatted_phone(bytes: &[u8], start: usize) -> Option<(usize, String)> {
+    let mut i = start;
+    let mut normalized = String::new();
+    let mut sep_used: Option<u8> = None;
+    if bytes[i] == b'+' {
+        if i + 2 >= bytes.len() || bytes[i + 1] != b'8' || bytes[i + 2] != b'4' {
+            return None;
+        }
+        normalized.push_str("+84");
+        i += 3;
+    } else if bytes[i] == b'0' {
+        normalized.push('0');
+        i += 1;
+    } else {
+        return None;
+    }
+    let mut digit_count = if normalized.starts_with('+') { 2 } else { 1 };
+    let mut last_was_sep = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            normalized.push(b as char);
+            digit_count += 1;
+            last_was_sep = false;
+            i += 1;
+            if digit_count > 12 {
+                return None;
+            }
+        } else if matches!(b, b'.' | b'-' | b' ') && !last_was_sep {
+            if let Some(prev_sep) = sep_used {
+                if prev_sep != b {
+                    break;
+                }
+            }
+            if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                sep_used = Some(b);
+                last_was_sep = true;
+                i += 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if sep_used.is_none() || !(9..=12).contains(&digit_count) {
+        return None;
+    }
+    if i < bytes.len() && (is_token_word_byte(bytes[i]) || bytes[i] == b'.') {
+        return None;
+    }
+    Some((i, normalized))
+}
+
+fn try_match_plain_number(bytes: &[u8], start: usize) -> Option<usize> {
+    if !bytes[start].is_ascii_digit() {
+        return None;
+    }
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let len = i - start;
+    if !(4..=24).contains(&len) {
+        return None;
+    }
+    if i < bytes.len() && is_token_word_byte(bytes[i]) {
+        return None;
+    }
+    // Skip 4-digit calendar year components inside dates like `01/12/2026` or `2026-12-01`.
+    if len == 4 {
+        let prev_date_sep = start > 0 && matches!(bytes[start - 1], b'/' | b'-');
+        let next_date_sep = i < bytes.len() && matches!(bytes[i], b'/' | b'-');
+        if prev_date_sep || next_date_sep {
+            return None;
+        }
+    }
+    Some(i)
+}
+
+/// Split plain message text into normal text and click-to-copy numeric tokens (IPv4 addresses,
+/// formatted Vietnamese phone numbers, and standalone 4-24 digit numbers such as ports, OTPs,
+/// bank accounts, and order IDs).
+pub(crate) fn split_copyable_numbers(text: &str) -> Vec<CopyableSpan<'_>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut last_emit = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        let can_start = (b.is_ascii_digit() || b == b'+')
+            && (i == 0 || (!is_token_word_byte(bytes[i - 1]) && bytes[i - 1] != b'.'));
+        if can_start {
+            let matched = if b.is_ascii_digit() {
+                try_match_ipv4(bytes, i)
+                    .map(|end| (end, text[i..end].to_string()))
+                    .or_else(|| try_match_formatted_phone(bytes, i))
+                    .or_else(|| {
+                        try_match_plain_number(bytes, i).map(|end| (end, text[i..end].to_string()))
+                    })
+            } else {
+                try_match_formatted_phone(bytes, i)
+            };
+            if let Some((end, value)) = matched {
+                if i > last_emit {
+                    out.push(CopyableSpan::Text(&text[last_emit..i]));
+                }
+                out.push(CopyableSpan::Copyable {
+                    display: &text[i..end],
+                    value,
+                });
+                last_emit = end;
+                i = end;
+                continue;
+            }
+        }
+        let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        i += ch_len;
+    }
+
+    if last_emit < text.len() {
+        out.push(CopyableSpan::Text(&text[last_emit..]));
+    }
+    out
+}
+
+fn render_copyable_number_span(
+    ui: &mut egui::Ui,
+    display: &str,
+    value: &str,
+    base_size: f32,
+    base_color: Color32,
+    pal: &ThemePalette,
+) -> Option<InlineClick> {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        display,
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(base_size),
+            color: base_color,
+            underline: Stroke::new(1.0_f32, base_color.linear_multiply(0.35)),
+            ..Default::default()
+        },
+    );
+    let resp = ui.add(egui::Label::new(job).sense(Sense::click()));
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            resp.rect.expand2(Vec2::new(2.0, 1.0)),
+            Rounding::same(4.0),
+            pal.primary.linear_multiply(0.16),
+        );
+    }
+    if resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(format!("Bấm để sao chép: {value}"))
+        .clicked()
+    {
+        ui.ctx().copy_text(value.to_string());
+        Some(InlineClick::CopyNumber(value.to_string()))
+    } else {
+        None
+    }
+}
+
 #[allow(dead_code)]
 fn render_markdown_inline_rich(
     ui: &mut egui::Ui,
@@ -1776,7 +1995,7 @@ fn render_markdown_inline_rich(
     base_size: f32,
     base_color: Color32,
     pal: &ThemePalette,
-) -> Option<String> {
+) -> Option<InlineClick> {
     render_markdown_inline_rich_opts(ui, text, base_size, base_color, pal, true)
 }
 
@@ -1787,7 +2006,7 @@ fn render_markdown_inline_rich_opts(
     base_color: Color32,
     pal: &ThemePalette,
     zalo_bold: bool,
-) -> Option<String> {
+) -> Option<InlineClick> {
     let runs = parse_inline_md_runs(text, zalo_bold);
     let links: Vec<&str> = runs
         .iter()
@@ -1803,8 +2022,14 @@ fn render_markdown_inline_rich_opts(
     let has_clickable_mention = runs
         .iter()
         .any(|r| matches!(r, InlineMdRun::Mention(s) if !is_all_mention(s)));
+    let has_copyable_num = runs.iter().any(|r| match r {
+        InlineMdRun::Plain(s) => split_copyable_numbers(s)
+            .iter()
+            .any(|sp| matches!(sp, CopyableSpan::Copyable { .. })),
+        _ => false,
+    });
 
-    if links.len() <= 1 && !has_clickable_mention {
+    if links.len() <= 1 && !has_clickable_mention && !has_copyable_num {
         let mut job = egui::text::LayoutJob::default();
         for run in &runs {
             append_md_run_to_job(&mut job, run, base_size, base_color, pal);
@@ -1824,12 +2049,39 @@ fn render_markdown_inline_rich_opts(
         return None;
     }
 
-    let mut clicked_mention: Option<String> = None;
+    let mut clicked_action: Option<InlineClick> = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let mut chunk = egui::text::LayoutJob::default();
         for run in &runs {
             match run {
+                InlineMdRun::Plain(s) => {
+                    for span in split_copyable_numbers(s) {
+                        match span {
+                            CopyableSpan::Text(part) => {
+                                append_md_run_to_job(
+                                    &mut chunk,
+                                    &InlineMdRun::Plain(part.to_string()),
+                                    base_size,
+                                    base_color,
+                                    pal,
+                                );
+                            }
+                            CopyableSpan::Copyable { display, value } => {
+                                if !chunk.is_empty() {
+                                    ui.add(egui::Label::new(std::mem::take(&mut chunk)).wrap());
+                                }
+                                if let Some(hit) = render_copyable_number_span(
+                                    ui, display, &value, base_size, base_color, pal,
+                                ) {
+                                    if clicked_action.is_none() {
+                                        clicked_action = Some(hit);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 InlineMdRun::Link { label, url } => {
                     if !chunk.is_empty() {
                         ui.add(egui::Label::new(std::mem::take(&mut chunk)).wrap());
@@ -1880,7 +2132,9 @@ fn render_markdown_inline_rich_opts(
                         .on_hover_text(format!("Xem thông tin {clean}"))
                         .clicked()
                     {
-                        clicked_mention = Some(clean);
+                        if clicked_action.is_none() {
+                            clicked_action = Some(InlineClick::Mention(clean));
+                        }
                     }
                 }
                 _ => {
@@ -1892,7 +2146,7 @@ fn render_markdown_inline_rich_opts(
             ui.add(egui::Label::new(chunk).wrap());
         }
     });
-    clicked_mention
+    clicked_action
 }
 
 #[allow(dead_code)]
@@ -1901,11 +2155,11 @@ pub(super) fn render_chat_markdown_block(
     raw: &str,
     text_col: Color32,
     pal: &ThemePalette,
-) -> Option<String> {
+) -> Option<InlineClick> {
     render_chat_markdown_block_opts(ui, raw, text_col, pal, true, true)
 }
 
-/// Bản có toggle: `enabled=false` → plaintext nguyên văn (không parse gì);
+/// Bản có toggle: `enabled=false` → plaintext nguyên văn (vẫn hỗ trợ click copy số);
 /// `zalo_bold` điều khiển `*đậm*` kiểu Zalo (xem consume_zalo_bold).
 pub(super) fn render_chat_markdown_block_opts(
     ui: &mut egui::Ui,
@@ -1914,13 +2168,42 @@ pub(super) fn render_chat_markdown_block_opts(
     pal: &ThemePalette,
     enabled: bool,
     zalo_bold: bool,
-) -> Option<String> {
+) -> Option<InlineClick> {
     let body_sz = if pal.is_zalo_pc { 14.5 } else { 14.0 };
     if !enabled {
-        ui.add(egui::Label::new(RichText::new(raw).size(body_sz).color(text_col)).wrap());
-        return None;
+        let mut clicked: Option<InlineClick> = None;
+        for line in raw.split('\n') {
+            let spans = split_copyable_numbers(line.trim_end_matches('\r'));
+            if spans.iter().any(|sp| matches!(sp, CopyableSpan::Copyable { .. })) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for sp in spans {
+                        match sp {
+                            CopyableSpan::Text(part) => {
+                                ui.add(
+                                    egui::Label::new(RichText::new(part).size(body_sz).color(text_col))
+                                        .wrap(),
+                                );
+                            }
+                            CopyableSpan::Copyable { display, value } => {
+                                if let Some(hit) = render_copyable_number_span(
+                                    ui, display, &value, body_sz, text_col, pal,
+                                ) {
+                                    if clicked.is_none() {
+                                        clicked = Some(hit);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            } else {
+                ui.add(egui::Label::new(RichText::new(line).size(body_sz).color(text_col)).wrap());
+            }
+        }
+        return clicked;
     }
-    let mut clicked_mention: Option<String> = None;
+    let mut clicked_mention: Option<InlineClick> = None;
     for block in split_md_blocks(raw) {
         match block {
             MdBlock::Code { lang, body } => render_code_block(ui, &lang, &body, pal),
@@ -1990,9 +2273,9 @@ fn render_code_block(ui: &mut egui::Ui, lang: &str, body: &str, pal: &ThemePalet
         });
 }
 
-fn render_md_table(ui: &mut egui::Ui, headers: &[String], rows: &[Vec<String>], text_col: Color32, pal: &ThemePalette, zalo_bold: bool) -> Option<String> {
+fn render_md_table(ui: &mut egui::Ui, headers: &[String], rows: &[Vec<String>], text_col: Color32, pal: &ThemePalette, zalo_bold: bool) -> Option<InlineClick> {
     let table_id = ui.next_auto_id().with(("md_table", headers.len(), rows.len()));
-    let mut clicked_mention: Option<String> = None;
+    let mut clicked_mention: Option<InlineClick> = None;
     egui::Frame::none()
         .fill(pal.bg_input)
         .stroke(Stroke::new(1.0_f32, pal.border))
@@ -2437,11 +2720,11 @@ pub(super) fn render_message_body(
             if let Some(cap) = extract_photo_user_caption(msg) {
                 ui.add_space(5.0);
                 let cap = crate::chat::text_emoticons_to_emoji(cap);
-                if let Some(name) =
+                if let Some(hit) =
                     render_chat_markdown_block_opts(ui, &cap, text_col, pal, md.enabled, md.zalo_bold)
                 {
                     if body_action.is_none() {
-                        body_action = Some(BubbleAction::OpenMentionProfile { name });
+                        body_action = Some(hit.into_bubble_action());
                     }
                 }
             }
@@ -2579,7 +2862,7 @@ pub(super) fn render_message_body(
         let clicked = with_mention_names(msg, display_text, || {
             render_chat_markdown_block_opts(ui, &shown, text_col, pal, md.enabled, md.zalo_bold)
         });
-        return clicked.map(|name| BubbleAction::OpenMentionProfile { name });
+        return clicked.map(InlineClick::into_bubble_action);
     };
 
     let link_col = pal.link_text;
@@ -2606,11 +2889,11 @@ pub(super) fn render_message_body(
 
     if !caption.is_empty() && caption != url {
         let caption = crate::chat::text_emoticons_to_emoji(&caption);
-        if let Some(name) =
+        if let Some(hit) =
             render_chat_markdown_block_opts(ui, &caption, text_col, pal, md.enabled, md.zalo_bold)
         {
             if body_action.is_none() {
-                body_action = Some(BubbleAction::OpenMentionProfile { name });
+                body_action = Some(hit.into_bubble_action());
             }
         }
         ui.add_space(4.0);
@@ -4810,9 +5093,9 @@ fn render_photo_album_grid(
     }
     if let Some(cap) = members.iter().find_map(|(_, m)| extract_photo_user_caption(m)) {
         ui.add_space(5.0);
-        if let Some(name) = render_chat_markdown_block(ui, cap, text_col, pal) {
+        if let Some(hit) = render_chat_markdown_block(ui, cap, text_col, pal) {
             if action.is_none() {
-                action = Some(BubbleAction::OpenMentionProfile { name });
+                action = Some(hit.into_bubble_action());
             }
         }
     }
@@ -5846,6 +6129,7 @@ pub(super) enum BubbleAction {
     OpenMentionProfile {
         name: String,
     },
+    CopyText(String),
     /// An action picked on one photo of an album row; `idx` is that photo's message index.
     AlbumMember {
         idx: usize,
