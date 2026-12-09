@@ -6,6 +6,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
+mod windows;
+
+/// Save or reset the Windows storage location when requested by the command line.
+///
+/// # Errors
+/// Returns an error if the requested location or configuration cannot be written.
+#[cfg(windows)]
+pub fn set_persistent_directory(args: &[String]) -> Result<bool> {
+    windows::set_directory(args)
+}
+
+/// Resolve the local API listener port from the command line or environment.
+pub fn api_port(args: &[String]) -> Option<u16> {
+    args.iter()
+        .position(|a| a == "--api-port")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<u16>().ok())
+        .or_else(|| {
+            std::env::var("CTDOZLITE_API_PORT")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+        })
+}
+
 /// Where the default (non `--data-dir`) storage lives on each platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform<'a> {
@@ -211,12 +236,13 @@ pub fn initialize(args: &[String]) -> Result<PathBuf> {
         Platform::Other
     };
     let (path, private) = resolve(args, &cwd, &executable, home.as_deref(), platform)?;
+    #[cfg(windows)]
+    let path = windows::select(args, &cwd, path, private)?;
     if matches!(platform, Platform::Linux { .. } | Platform::Windows { .. })
         && !has_explicit_data_dir(args)
     {
         // Older builds stored app data in the working directory (e.g. Downloads for portable
-        // Windows binaries). Migrate existing data once into the per-user folder without
-        // deleting the original copy.
+        // Windows binaries or HOME on Linux). Migrate existing data once without deleting the original.
         let candidates = legacy_candidates(&path, &cwd, home.as_deref());
         match migrate_legacy_data(&path, &candidates) {
             Ok(Some(from)) => eprintln!(
@@ -228,6 +254,7 @@ pub fn initialize(args: &[String]) -> Result<PathBuf> {
             Err(e) => eprintln!("⚠️ Không chuyển được dữ liệu cũ sang {}: {e:#}", path.display()),
         }
     }
+    #[cfg(not(windows))]
     prepare(&path, private)?;
     // Legacy storage callers use relative paths; switch once before creating workers.
     std::env::set_current_dir(&path)
