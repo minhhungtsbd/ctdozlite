@@ -1464,6 +1464,11 @@ fn process_viewport_command(
         }),
         ViewportCommand::Icon(icon) => {
             let winit_icon = icon.and_then(|icon| to_winit_icon(&icon));
+            #[cfg(target_os = "windows")]
+            {
+                use winit::platform::windows::WindowExtWindows as _;
+                window.set_taskbar_icon(winit_icon.clone());
+            }
             window.set_window_icon(winit_icon);
         }
         ViewportCommand::IMERect(rect) => {
@@ -1701,6 +1706,11 @@ pub fn create_winit_window_attributes(
 
     if let Some(icon) = icon {
         let winit_icon = to_winit_icon(&icon);
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows as _;
+            window_attributes = window_attributes.with_taskbar_icon(winit_icon.clone());
+        }
         window_attributes = window_attributes.with_window_icon(winit_icon);
     }
 

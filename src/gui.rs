@@ -150,10 +150,19 @@ mod win32_frameless {
     const GWL_STYLE: i32 = -16;
     const GWL_EXSTYLE: i32 = -20;
     const GWLP_WNDPROC: i32 = -4;
+    const GCLP_HICON: i32 = -14;
+    const GCLP_HICONSM: i32 = -34;
 
     const WM_ERASEBKGND: u32 = 0x0014;
     const WM_STYLECHANGING: u32 = 0x007C;
+    const WM_GETICON: u32 = 0x007F;
+    const WM_SETICON: u32 = 0x0080;
     const WM_NCDESTROY: u32 = 0x0082;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTSIZE: u32 = 0x0040;
+    const LR_SHARED: u32 = 0x8000;
 
     // winit 0.30 keeps WS_CAPTION | WS_THICKFRAME and WS_EX_WINDOWEDGE even for undecorated
     // windows. Intel/hybrid WGL drivers use AdjustWindowRectEx on those bits and shift rendering,
@@ -219,6 +228,7 @@ mod win32_frameless {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentThreadId() -> u32;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> usize;
     }
 
     #[link(name = "dwmapi")]
@@ -248,6 +258,23 @@ mod win32_frameless {
         fn SetWindowLongW(hwnd: usize, n_index: i32, dw_new_long: i32) -> i32;
         #[cfg(target_pointer_width = "64")]
         fn SetWindowLongPtrW(hwnd: usize, n_index: i32, dw_new_long: isize) -> isize;
+        #[cfg(target_pointer_width = "64")]
+        fn GetClassLongPtrW(hwnd: usize, n_index: i32) -> isize;
+        #[cfg(target_pointer_width = "64")]
+        fn SetClassLongPtrW(hwnd: usize, n_index: i32, dw_new_long: isize) -> isize;
+        #[cfg(not(target_pointer_width = "64"))]
+        fn GetClassLongW(hwnd: usize, n_index: i32) -> u32;
+        #[cfg(not(target_pointer_width = "64"))]
+        fn SetClassLongW(hwnd: usize, n_index: i32, dw_new_long: i32) -> u32;
+        fn LoadImageW(
+            h_inst: usize,
+            name: *const u16,
+            r#type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> usize;
+        fn SendMessageW(hwnd: usize, msg: u32, w_param: usize, l_param: isize) -> isize;
         fn CallWindowProcW(
             lp_prev_wnd_func: usize,
             hwnd: usize,
@@ -524,6 +551,56 @@ mod win32_frameless {
         }
     }
 
+    /// Ensures the Win32 window class and HWND have the embedded PE `RT_GROUP_ICON` (#1)
+    /// installed as fallback for `GCLP_HICON` / `ICON_BIG` so Windows 11 Taskbar never falls
+    /// back to the blank white document icon (`IDI_APPLICATION`) after frameless style updates.
+    fn ensure_win32_window_icons(hwnd: usize) {
+        if !is_valid_window(hwnd) {
+            return;
+        }
+        // SAFETY: `hwnd` is a valid top-level window on the GUI thread; resource ordinal 1 is
+        // embedded by `build.rs` and loaded with `LR_SHARED` (owned by the OS, never freed).
+        unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            if hinst == 0 {
+                return;
+            }
+            let res_id = 1usize as *const u16;
+            let hicon_big = LoadImageW(hinst, res_id, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
+            if hicon_big == 0 {
+                return;
+            }
+            let hicon_sm = LoadImageW(hinst, res_id, IMAGE_ICON, 16, 16, LR_SHARED);
+            let hicon_sm = if hicon_sm != 0 { hicon_sm } else { hicon_big };
+
+            #[cfg(target_pointer_width = "64")]
+            {
+                if GetClassLongPtrW(hwnd, GCLP_HICON) == 0 {
+                    let _ = SetClassLongPtrW(hwnd, GCLP_HICON, hicon_big as isize);
+                }
+                if GetClassLongPtrW(hwnd, GCLP_HICONSM) == 0 {
+                    let _ = SetClassLongPtrW(hwnd, GCLP_HICONSM, hicon_sm as isize);
+                }
+            }
+            #[cfg(not(target_pointer_width = "64"))]
+            {
+                if GetClassLongW(hwnd, GCLP_HICON) == 0 {
+                    let _ = SetClassLongW(hwnd, GCLP_HICON, hicon_big as i32);
+                }
+                if GetClassLongW(hwnd, GCLP_HICONSM) == 0 {
+                    let _ = SetClassLongW(hwnd, GCLP_HICONSM, hicon_sm as i32);
+                }
+            }
+
+            if SendMessageW(hwnd, WM_GETICON, ICON_BIG, 0) == 0 {
+                let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big as isize);
+            }
+            if SendMessageW(hwnd, WM_GETICON, ICON_SMALL, 0) == 0 {
+                let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_sm as isize);
+            }
+        }
+    }
+
     /// Attaches the `WM_STYLECHANGING` filter once per `HWND` and strips initial border bits.
     /// Returns `(newly_subclassed, style_changed)`.
     pub(super) fn install_frameless_subclass(hwnd: usize) -> (bool, bool) {
@@ -542,6 +619,9 @@ mod win32_frameless {
             }
         }
         let style_changed = sync_frameless_style(hwnd);
+        if newly_subclassed {
+            ensure_win32_window_icons(hwnd);
+        }
         (newly_subclassed, style_changed)
     }
 
@@ -3632,6 +3712,17 @@ pub(crate) fn queue_zinstant_fetch(
     );
 }
 
+/// Gate automatic Telegram forwarding strictly to real-time live message deliveries so
+/// startup summaries, SQLite/cloud history hydration, refresh, and Sync V1/V2 replays never
+/// re-push old messages when upgrading or restarting ZBolt.
+pub(crate) fn should_auto_forward_to_telegram(
+    live_delivery: bool,
+    is_history_delivery: bool,
+    startup_summaries: bool,
+) -> bool {
+    live_delivery && !is_history_delivery && !startup_summaries
+}
+
 /// Emit a masked or unmasked corner popup and OS banner without borrowing `self.threads`.
 #[allow(clippy::too_many_arguments)]
 fn push_thread_chat_notification(
@@ -4992,12 +5083,41 @@ impl ZaloGuiApp {
                                     .map(|m| m.ts)
                                     .max()
                                     .unwrap_or(0);
-                                let old_ids: std::collections::HashSet<String> = existing
-                                    .messages
-                                    .iter()
-                                    .filter(|m| !m.id.is_empty())
-                                    .map(|m| m.id.clone())
-                                    .collect();
+                                let mut old_ids: std::collections::HashSet<String> =
+                                    std::collections::HashSet::with_capacity(
+                                        existing.messages.len() * 2,
+                                    );
+                                for m in &existing.messages {
+                                    if !m.id.is_empty() {
+                                        old_ids.insert(m.id.clone());
+                                    }
+                                    if !m.client_message_id.is_empty() {
+                                        old_ids.insert(m.client_message_id.clone());
+                                        old_ids.insert(format!("out_{}", m.client_message_id));
+                                    }
+                                }
+                                let tg_live_candidates: Vec<ChatMessage> =
+                                    if should_auto_forward_to_telegram(
+                                        live_delivery,
+                                        is_history_delivery,
+                                        startup_summaries,
+                                    ) && self.settings.tg_sync.enabled
+                                        && self.settings.tg_sync.has_credentials()
+                                        && !self.settings.tg_sync.is_excluded(&existing.id)
+                                    {
+                                        nt.messages
+                                            .iter()
+                                            .filter(|m| {
+                                                !m.id.is_empty()
+                                                    && !old_ids.contains(&m.id)
+                                                    && (m.client_message_id.is_empty()
+                                                        || !old_ids.contains(&m.client_message_id))
+                                            })
+                                            .cloned()
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
                                 let seen = existing.unread.last_seen_id.as_deref().unwrap_or("");
                                 #[cfg(windows)]
                                 if parked_live
@@ -5140,30 +5260,17 @@ impl ZaloGuiApp {
                                 }
                                 let added = existing.messages.len().saturating_sub(old_len);
                                 if added > 0 {
-                                    if self.settings.tg_sync.enabled
-                                        && self.settings.tg_sync.has_credentials()
-                                        && !self.settings.tg_sync.is_excluded(&existing.id)
-                                    {
-                                        let tg_fresh: Vec<ChatMessage> = existing
-                                            .messages
-                                            .iter()
-                                            .filter(|m| {
-                                                !m.id.is_empty() && !old_ids.contains(&m.id)
-                                            })
-                                            .cloned()
-                                            .collect();
-                                        if !tg_fresh.is_empty() {
-                                            if let Some(wtx) = WORKER_TX.get() {
-                                                let _ = wtx.send(
-                                                    WorkerCmd::TgSyncForwardMessages {
-                                                        thread_id: existing.id.clone(),
-                                                        thread_name: existing.name.clone(),
-                                                        is_group: existing.is_group,
-                                                        is_muted: is_thread_muted,
-                                                        messages: tg_fresh,
-                                                    },
-                                                );
-                                            }
+                                    if !tg_live_candidates.is_empty() {
+                                        if let Some(wtx) = WORKER_TX.get() {
+                                            let _ = wtx.send(
+                                                WorkerCmd::TgSyncForwardMessages {
+                                                    thread_id: existing.id.clone(),
+                                                    thread_name: existing.name.clone(),
+                                                    is_group: existing.is_group,
+                                                    is_muted: is_thread_muted,
+                                                    messages: tg_live_candidates,
+                                                },
+                                            );
                                         }
                                     }
                                     // Group Workspace: tin mới khớp từ khóa → toast ưu tiên.
@@ -9570,6 +9677,26 @@ mod zbolt_settings_tests {
     }
 
     #[test]
+    fn telegram_auto_forward_allows_only_live_deliveries() {
+        assert!(super::should_auto_forward_to_telegram(true, false, false));
+        // Startup summaries, history hydration, and non-live refresh/Sync batches must NEVER auto-forward:
+        assert!(!super::should_auto_forward_to_telegram(false, false, false));
+        assert!(!super::should_auto_forward_to_telegram(false, true, false));
+        assert!(!super::should_auto_forward_to_telegram(false, false, true));
+        assert!(!super::should_auto_forward_to_telegram(true, true, false));
+    }
+
+    #[test]
+    fn app_icon_decodes_to_crisp_64x64_rgba_for_win32_taskbar() {
+        let icon = super::theme::load_app_icon().expect("embedded ZBolt icon should decode");
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        // Must contain non-white ZBolt brand blue pixels (not a blank white icon)
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] > 200 && px[2] > 180 && px[0] < 80));
+    }
+
+    #[test]
     fn split_copyable_numbers_extracts_ipv4_ports_phones_and_otps_cleanly() {
         use super::messages::{split_copyable_numbers, CopyableSpan};
 
@@ -9687,6 +9814,8 @@ impl ZaloGuiApp {
     fn restore_windows_tray(&mut self, ctx: &egui::Context) {
         if let Some(tray) = self.windows_tray.take() {
             tray.restore_window();
+            // Force taskbar ICON_BIG re-sync after Windows restores the taskbar button.
+            self.last_synced_icon_unread = None;
             if self.app_locked {
                 self.app_lock_ui.focus_requested = true;
             }

@@ -783,7 +783,12 @@ impl MessageStore {
                 tg_msg_id INTEGER NOT NULL DEFAULT 0,
                 ts INTEGER NOT NULL DEFAULT 0
             );
-            CREATE INDEX IF NOT EXISTS idx_tg_msg_by_tg ON tg_msg_map(tg_chat_id, tg_msg_id);",
+            CREATE INDEX IF NOT EXISTS idx_tg_msg_by_tg ON tg_msg_map(tg_chat_id, tg_msg_id);
+            CREATE TABLE IF NOT EXISTS tg_msg_dedup (
+                dedup_key TEXT PRIMARY KEY,
+                tg_msg_id INTEGER NOT NULL DEFAULT 0,
+                ts INTEGER NOT NULL DEFAULT 0
+            );",
         )?;
         Ok(())
     }
@@ -1241,6 +1246,67 @@ impl MessageStore {
                 |_| Ok(()),
             )
             .is_ok()
+    }
+
+    /// Return `true` when ANY canonical ID or content fingerprint in `keys` is already recorded
+    /// in either `tg_msg_map` (legacy/primary) or `tg_msg_dedup` (aliases + content fingerprint).
+    pub fn tg_msg_has_any_key(&self, keys: &[String]) -> bool {
+        if keys.is_empty() {
+            return false;
+        }
+        let _ = Self::ensure_script_schema(&self.conn);
+        for key in keys {
+            if key.is_empty() {
+                continue;
+            }
+            if self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM tg_msg_map WHERE zalo_msg_id = ?1",
+                    params![key],
+                    |_| Ok(()),
+                )
+                .is_ok()
+            {
+                return true;
+            }
+            if self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM tg_msg_dedup WHERE dedup_key = ?1",
+                    params![key],
+                    |_| Ok(()),
+                )
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Record additional deduplication keys (client ID, wire server ID, content fingerprint) for
+    /// an already-synced message without inflating `tg_msg_count()`.
+    pub fn tg_msg_put_dedup_keys(&mut self, keys: &[String], tg_msg_id: i64) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let _ = Self::ensure_script_schema(&self.conn);
+        let now = crate::login::unix_now();
+        for key in keys {
+            if key.is_empty() {
+                continue;
+            }
+            self.conn.execute(
+                "INSERT INTO tg_msg_dedup (dedup_key, tg_msg_id, ts)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(dedup_key) DO UPDATE SET
+                    tg_msg_id = CASE WHEN excluded.tg_msg_id > 0 THEN excluded.tg_msg_id ELSE tg_msg_dedup.tg_msg_id END,
+                    ts = excluded.ts",
+                params![key, tg_msg_id, now],
+            )?;
+        }
+        Ok(())
     }
 
     /// Look up the Telegram `message_id` corresponding to a Zalo `msg_id` (for reply chains).

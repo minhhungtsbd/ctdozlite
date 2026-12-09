@@ -1521,9 +1521,75 @@ pub async fn send_media_or_chunked(
     Ok(first_mid)
 }
 
+fn wire_id_to_string(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty() && t != "0").then(|| t.to_string())
+        }
+        serde_json::Value::Number(n) => {
+            let s = n.to_string();
+            (s != "0").then_some(s)
+        }
+        _ => None,
+    }
+}
+
+/// Build all deduplication keys for a Zalo message so version upgrades, `out_<cid>` -> server
+/// `msgId` reconciliation, and history re-hydration never re-sync an already-backed-up message.
+pub(crate) fn message_dedup_keys(thread_id: &str, msg: &crate::chat::ChatMessage) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::with_capacity(7);
+    let mut push_uniq = |k: String| {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() && !keys.iter().any(|existing| existing == trimmed) {
+            keys.push(trimmed.to_string());
+        }
+    };
+
+    let id_t = msg.id.trim();
+    if !id_t.is_empty() && !id_t.starts_with("local_") && !id_t.starts_with("tgzalo-") {
+        push_uniq(id_t.to_string());
+        if let Some(stripped) = id_t.strip_prefix("out_") {
+            if !stripped.is_empty() {
+                push_uniq(stripped.to_string());
+            }
+        }
+    }
+    let cid = msg.client_message_id.trim();
+    if !cid.is_empty() {
+        push_uniq(cid.to_string());
+        push_uniq(format!("out_{cid}"));
+    }
+    if let Some(wid) = msg.wire_ref.server_id.as_ref().and_then(wire_id_to_string) {
+        push_uniq(wid);
+    }
+    if let Some(wcid) = msg.wire_ref.client_id.as_ref().and_then(wire_id_to_string) {
+        push_uniq(wcid.clone());
+        push_uniq(format!("out_{wcid}"));
+    }
+    // Stable content+timestamp fingerprint (second precision) guards against ID format changes
+    // across versions or backup re-imports for the same conversation.
+    if msg.ts > 0 && !thread_id.trim().is_empty() {
+        let ts_sec = crate::clock::normalize_ts_ms(msg.ts) / 1000;
+        let payload = format!(
+            "{}|{}|{}|{}|{}|{:?}",
+            thread_id.trim(),
+            if msg.is_outgoing { "1" } else { "0" },
+            msg.text.trim(),
+            msg.link_url.as_deref().unwrap_or("").trim(),
+            msg.link_thumb.as_deref().unwrap_or("").trim(),
+            msg.kind,
+        );
+        let h = sha256_hex(payload.as_bytes());
+        let short_h: String = h.chars().take(16).collect();
+        push_uniq(format!("fp:{}:{}:{short_h}", thread_id.trim(), ts_sec));
+    }
+    keys
+}
+
 /// Sync a chronological slice of Zalo messages for one thread to its Telegram Forum Topic.
 ///
-/// - Skips messages already recorded in `tg_msg_map` (idempotent).
+/// - Skips messages already recorded in `tg_msg_map` or `tg_msg_dedup` (idempotent across ID formats).
 /// - Groups consecutive photo messages from the same sender into native albums (up to 10 photos).
 /// - Recovers automatically if the mapped Telegram topic was deleted manually.
 /// - Respects `pace_delay` between Telegram API calls to stay safely below rate limits.
@@ -1550,15 +1616,21 @@ where
         return Ok(0);
     }
 
-    // Filter out already-synced or synthetic local/echo messages before touching Telegram.
+    // Filter out already-synced or synthetic local/echo messages before touching Telegram,
+    // checking primary ID, client/wire alias IDs, and content+timestamp fingerprint.
     let db_p = db_path.to_string();
-    let msg_ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
-    let already_synced: HashSet<String> = tokio::task::spawn_blocking(move || {
+    let msg_key_sets: Vec<(usize, Vec<String>)> = messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (i, message_dedup_keys(thread_id, m)))
+        .collect();
+    let check_sets = msg_key_sets.clone();
+    let already_synced_indices: HashSet<usize> = tokio::task::spawn_blocking(move || {
         let mut set = HashSet::new();
         if let Ok(st) = crate::store::MessageStore::open(&db_p) {
-            for id in msg_ids {
-                if !id.is_empty() && st.tg_msg_has_zalo(&id) {
-                    set.insert(id);
+            for (i, keys) in check_sets {
+                if !keys.is_empty() && st.tg_msg_has_any_key(&keys) {
+                    set.insert(i);
                 }
             }
         }
@@ -1567,15 +1639,25 @@ where
     .await
     .unwrap_or_default();
 
-    let pending: Vec<&crate::chat::ChatMessage> = messages
-        .iter()
-        .filter(|m| {
-            !m.id.is_empty()
-                && !m.id.starts_with("local_")
-                && !m.id.starts_with("tgzalo-")
-                && !already_synced.contains(&m.id)
-        })
-        .collect();
+    let mut seen_in_batch: HashSet<String> = HashSet::new();
+    let mut pending: Vec<&crate::chat::ChatMessage> = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        if m.id.is_empty()
+            || m.id.starts_with("local_")
+            || m.id.starts_with("tgzalo-")
+            || already_synced_indices.contains(&i)
+        {
+            continue;
+        }
+        let keys = &msg_key_sets[i].1;
+        if keys.iter().any(|k| seen_in_batch.contains(k)) {
+            continue;
+        }
+        for k in keys {
+            seen_in_batch.insert(k.clone());
+        }
+        pending.push(m);
+    }
     if pending.is_empty() {
         return Ok(0);
     }
@@ -1693,11 +1775,17 @@ where
                         other => other,
                     };
                     if let Ok(tg_mids) = send_res {
-                        let records: Vec<(String, i64)> = downloaded
+                        let records: Vec<(String, i64, Vec<String>)> = downloaded
                             .iter()
                             .enumerate()
                             .map(|(i, (zid, _, _))| {
-                                (zid.clone(), *tg_mids.get(i).or(tg_mids.first()).unwrap_or(&0))
+                                let tmid = *tg_mids.get(i).or(tg_mids.first()).unwrap_or(&0);
+                                let dkeys = slice
+                                    .iter()
+                                    .find(|m| m.id == *zid)
+                                    .map(|m| message_dedup_keys(thread_id, m))
+                                    .unwrap_or_default();
+                                (zid.clone(), tmid, dkeys)
                             })
                             .collect();
                         record_synced_pairs(db_path, thread_id, &cfg.group_id, topic_id, records)
@@ -1765,12 +1853,13 @@ where
 
         if let Ok(tg_mid) = send_one {
             if tg_mid > 0 {
+                let dkeys = message_dedup_keys(thread_id, msg);
                 record_synced_pairs(
                     db_path,
                     thread_id,
                     &cfg.group_id,
                     topic_id,
-                    vec![(msg.id.clone(), tg_mid)],
+                    vec![(msg.id.clone(), tg_mid, dkeys)],
                 )
                 .await;
                 synced_now += 1;
@@ -1843,15 +1932,16 @@ async fn record_synced_pairs(
     thread_id: &str,
     tg_chat_id: &str,
     tg_topic_id: i64,
-    pairs: Vec<(String, i64)>,
+    pairs: Vec<(String, i64, Vec<String>)>,
 ) {
     let db_p = db_path.to_string();
     let tid = thread_id.to_string();
     let cid = tg_chat_id.to_string();
     let _ = tokio::task::spawn_blocking(move || {
         if let Ok(mut st) = crate::store::MessageStore::open(&db_p) {
-            for (zalo_mid, tg_mid) in pairs {
+            for (zalo_mid, tg_mid, dedup_keys) in pairs {
                 let _ = st.tg_msg_put(&zalo_mid, &tid, &cid, tg_topic_id, tg_mid);
+                let _ = st.tg_msg_put_dedup_keys(&dedup_keys, tg_mid);
                 if tg_mid > 0 {
                     let _ = st.bridge_sent_put(&format!("{cid}:{tg_mid}"), &zalo_mid);
                 }
@@ -2090,12 +2180,13 @@ pub async fn process_telegram_updates(
                             Ok((_, sent_msg)) => {
                                 sent_ok = true;
                                 if !sent_msg.id.is_empty() {
+                                    let dkeys = message_dedup_keys(&mapping.thread_id, &sent_msg);
                                     record_synced_pairs(
                                         db_path,
                                         &mapping.thread_id,
                                         &chat_str,
                                         tid_num,
-                                        vec![(sent_msg.id, msg.message_id)],
+                                        vec![(sent_msg.id, msg.message_id, dkeys)],
                                     )
                                     .await;
                                 }
@@ -2132,12 +2223,13 @@ pub async fn process_telegram_updates(
                         })
                         .unwrap_or_default();
                     if !zalo_mid.is_empty() {
+                        let dkeys = vec![zalo_mid.clone()];
                         record_synced_pairs(
                             db_path,
                             &mapping.thread_id,
                             &chat_str,
                             tid_num,
-                            vec![(zalo_mid, msg.message_id)],
+                            vec![(zalo_mid, msg.message_id, dkeys)],
                         )
                         .await;
                     }
@@ -2721,5 +2813,61 @@ mod tests {
             Some("z_msg_1")
         );
         assert_eq!(st.tg_msg_count(), 1);
+    }
+
+    #[test]
+    fn tg_dedup_matches_reconciled_client_wire_ids_and_content_fingerprint() {
+        let mut st = crate::store::MessageStore::open(":memory:").unwrap();
+        let sent_local = crate::chat::ChatMessage {
+            id: "out_1733000111".into(),
+            client_message_id: "1733000111".into(),
+            sender: "Tôi".into(),
+            text: "Xin chào anh".into(),
+            is_outgoing: true,
+            ts: 1_733_000_111_250,
+            ..Default::default()
+        };
+        let keys_sent = message_dedup_keys("u_42", &sent_local);
+        st.tg_msg_put(&sent_local.id, "u_42", "-100555", 77, 901).unwrap();
+        st.tg_msg_put_dedup_keys(&keys_sent, 901).unwrap();
+        // Adding dedup aliases must NOT inflate tg_msg_count().
+        assert_eq!(st.tg_msg_count(), 1);
+
+        // Same message hydrated later with a server msgId after a version upgrade:
+        let mut reconciled = crate::chat::ChatMessage {
+            id: "5889900112233".into(),
+            client_message_id: "1733000111".into(),
+            sender: "Tôi".into(),
+            text: "Xin chào anh".into(),
+            is_outgoing: true,
+            ts: 1_733_000_111_250,
+            ..Default::default()
+        };
+        reconciled.wire_ref.server_id = Some(serde_json::json!("5889900112233"));
+        assert!(st.tg_msg_has_any_key(&message_dedup_keys("u_42", &reconciled)));
+
+        // Even if ALL IDs differ (e.g. backup import or ID format change), content+ts fingerprint matches:
+        let reimported = crate::chat::ChatMessage {
+            id: "legacy_999".into(),
+            client_message_id: String::new(),
+            sender: "Minh".into(),
+            text: "Xin chào anh".into(),
+            is_outgoing: true,
+            ts: 1_733_000_111, // seconds instead of ms!
+            ..Default::default()
+        };
+        assert!(st.tg_msg_has_any_key(&message_dedup_keys("u_42", &reimported)));
+
+        // Distinct message is NOT falsely deduplicated:
+        let other = crate::chat::ChatMessage {
+            id: "5889900999999".into(),
+            client_message_id: "1733000222".into(),
+            sender: "Tôi".into(),
+            text: "Tin nhắn mới hoàn toàn".into(),
+            is_outgoing: true,
+            ts: 1_733_000_222_000,
+            ..Default::default()
+        };
+        assert!(!st.tg_msg_has_any_key(&message_dedup_keys("u_42", &other)));
     }
 }

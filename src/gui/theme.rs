@@ -1292,9 +1292,18 @@ pub fn emoji_to_tex_key(emoji: &str) -> &'static str {
 
 pub(super) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/zalo_pc_icon.png");
 
-/// Decode the embedded 256x256 RGBA application icon for the OS window/taskbar (`ViewportBuilder::with_icon`).
+/// Decode the embedded application icon into a crisp 64x64 RGBA buffer for the OS window and
+/// Windows taskbar (`ViewportBuilder::with_icon` / `ViewportCommand::Icon`). Using 64x64 matches
+/// `load_app_icon_with_badge` and avoids oversized Win32 `CreateIcon` masks falling back to blank.
 pub fn load_app_icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
+    let base = image::load_from_memory(APP_ICON_PNG).ok()?;
+    let size: u32 = 64;
+    let img = image::imageops::resize(
+        &base.to_rgba8(),
+        size,
+        size,
+        image::imageops::FilterType::Lanczos3,
+    );
     let (width, height) = img.dimensions();
     Some(egui::IconData {
         rgba: img.into_raw(),
