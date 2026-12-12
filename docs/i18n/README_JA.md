@@ -16,11 +16,11 @@ ElectronやChromiumを一切使わず、純**Rust**（`eframe`/`egui` + `ratatui
 
 ---
 
-## ⚡ パフォーマンス比較 (`v0.1.4`)
+## ⚡ パフォーマンス比較 (`v0.1.7`)
 
 | 指標 (Windows 11, `--release`) | 公式 Electron 版 | `ctdozlite` (Rust Native) |
 | :--- | :--- | :--- |
-| **待機時 RAM (Working Set)** | 1,800 – 1,975 MB | **約 156 MB** *(Private: 約 62–80 MB、91%以上削減)* |
+| **待機時 RAM (Working Set)** | 1,800 – 1,975 MB | **約 97 MB** *(94%以上削減)* |
 | **常駐プロセス数** | 7 プロセス | **単一ネイティブプロセス (1個)** |
 | **ウィンドウ起動時間** | 2.5 – 4.0 秒 | **約 0.04 – 0.15 秒** |
 | **ランタイム依存** | Chromium + Node.js | **純ネイティブバイナリ**（ビデオ通話のみ `ffmpeg` 任意） |
@@ -29,8 +29,8 @@ ElectronやChromiumを一切使わず、純**Rust**（`eframe`/`egui` + `ratatui
 
 ## ✨ 主な特徴
 
-- **リアルタイムチャット＆メディア:** 1対1・グループ・My Cloud、引用返信、転送、リアクション、グループ投票（Polls）、UTF-16 `@メンション`、`Ctrl+V` 画像貼り付け、スタンプ候補表示、PDF/Office/CSV 内蔵プレビュー。
-- **デュアル履歴同期 (Sync V2 / V1):** Wasmtime による iOS Sync V2（`libzproto_wasm`）と Android Sync V1（RSA-2048 + AES-256 + LZMA2）の自動フォールバック。
+- **リアルタイムチャット＆メディア:** 1対1・グループ・My Cloud、引用返信、転送、リアクション、グループ投票（Polls）、UTF-16 `@メンション`、`Ctrl+V` / `Cmd+V` 画像貼り付け、スタンプ候補表示、40+形式の PDF/SVG/Office/圧縮/コード 内蔵プレビュー。
+- **デュアル履歴同期 (Sync V2 / V1):** 純Rust製 iOS Sync V2（`#274`、デフォルトで Wasmtime 不要）と Android Sync V1（RSA-2048 + AES-256 + LZMA2）の自動フォールバック。
 - **3層ストレージ管理＆マルチアカウント:** アカウント別 SQLite WAL（`accounts/<uin>_history.db`）、**メディア / キャッシュ / システム**容量の可視化・一括削除・保存先フォルダ移動。
 - **4桁PINロック＆システムトレイ:** クイックロック（`Ctrl+L`）、アイドル/スリープ時の自動ロック、通知内容の秘匿、Windows/Linux トレイ常駐。
 - **純Rust製 VoIP ＆ デュアルUI:** ZRTP・Opus音声・H.264映像通話、GUI（`egui`）/ TUI（`ratatui`）、ローカル REST/MCP サーバー、Rhai スクリプト、Telegram 双方向ブリッジ。
@@ -94,7 +94,7 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 数千万人のユーザーを支えるプラットフォームを構築された **VNG Corporation** および **Zalo** 開発チームに深く敬意と感謝を表します。
 
 - **独自実装と商標について:** すべてのコードはプロトコル互換性研究のため Rust でゼロから記述されており、リリース物に Zalo の固有バイナリは含まれません。`Zalo` の名称は互換対象を示す記述的用途にのみ使用しています。
-- **第三者素材および72時間以内の対応:** 研究参照用の `web-bundle/` およびテスト用スタンプ `src/assets/ami_fat_cat/` は権利者の要請があり次第直ちに削除し、VNG/Zalo や権利者からの正当な要請には **72時間以内に回答・対応**します。
+- **第三者素材および72時間以内の対応:** テスト用スタンプ `src/assets/ami_fat_cat/` は権利者の要請があり次第直ちに削除し（旧 `web-bundle/` ディレクトリはリポジトリから完全削除済み）、VNG/Zalo や権利者からの正当な要請には **72時間以内に回答・対応**します。
 
 ## 📜 ライセンス
 

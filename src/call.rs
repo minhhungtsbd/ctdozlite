@@ -1022,13 +1022,17 @@ pub struct PolledControlEvents {
     pub mute: Vec<crate::chat::MuteControlEvent>,
     pub typing: Vec<crate::chat::TypingEvent>,
     pub seen: Vec<crate::chat::SeenEvent>,
-    pub sync: Vec<crate::chat::MobileSyncControlEvent>,
+    pub sync: Vec<crate::chat::SyncControlEventV2>,
     pub archived_chat: Vec<crate::chat::ArchivedChatControlEvent>,
     pub archived_chat_status: Vec<crate::chat::ArchivedChatStatusEvent>,
     /// True on an initial-cursor poll when historical `my_settings` events contained
     /// `archived_chat_status`, signalling the worker to run an authoritative GET instead of
     /// applying historical replay values directly.
     pub archived_status_needs_resync: bool,
+    /// True on an initial-cursor poll when historical `mute` events were present, signalling the
+    /// worker to fetch the authoritative `/api/social/profile/getmute` snapshot instead of
+    /// applying stale replay events directly.
+    pub mute_needs_resync: bool,
 }
 
 /// Decode a single `lp_control` response payload into structured control events.
@@ -1073,16 +1077,17 @@ pub fn decode_polled_control_events(
             .collect();
         return PolledControlEvents {
             voip: fresh_invites,
-            mute,
+            mute: Vec::new(),
             typing,
             seen,
             sync: Vec::new(),
             archived_chat,
             archived_chat_status: Vec::new(),
             archived_status_needs_resync: !archived_chat_status.is_empty(),
+            mute_needs_resync: crate::chat::has_mute_control_items(data_node),
         };
     }
-    let sync = crate::chat::extract_mobile_sync_controls(data_node);
+    let sync = crate::chat::extract_sync_control_events_v2(data_node);
     let voip = extract_voip_controls(data_node);
     PolledControlEvents {
         voip,
@@ -1093,6 +1098,7 @@ pub fn decode_polled_control_events(
         archived_chat,
         archived_chat_status,
         archived_status_needs_resync: false,
+        mute_needs_resync: false,
     }
 }
 
@@ -1129,7 +1135,8 @@ pub async fn poll_control_events_full(
     }
     state.update_from_response(data_node);
     crate::chat::dispatch_file_done_controls(data_node);
-    let events = decode_polled_control_events(data_node, is_initial_cursor, ts);
+    let decode_now = crate::login::unix_now();
+    let events = decode_polled_control_events(data_node, is_initial_cursor, decode_now);
     if !is_initial_cursor && !events.voip.is_empty() {
         trace_line(
             "CTRL",
@@ -1163,7 +1170,11 @@ pub async fn poll_control_events(
         batch.mute,
         batch.typing,
         batch.seen,
-        batch.sync,
+        batch
+            .sync
+            .into_iter()
+            .filter_map(crate::chat::SyncControlEventV2::into_legacy)
+            .collect(),
     ))
 }
 

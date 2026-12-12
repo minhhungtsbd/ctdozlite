@@ -123,6 +123,12 @@ pub struct Domains {
     /// `zpw_service_map_v3.label[0]` — `/api/archivedchat/*` and label endpoints.
     #[serde(default = "default_label")]
     pub label: String,
+    /// `zwid.api.zalo.me` — `/api/znoise` (`cmd 12390`) ID resolution for Sync V2.
+    #[serde(default = "default_zwid")]
+    pub zwid: String,
+    /// `zpw_service_map_v3.sync_action[0]` — `/api/sync_action/media` (`cmd 16213`).
+    #[serde(default = "default_sync_action")]
+    pub sync_action: String,
     /// `zpw_ws[...]` — control websocket endpoints (`wss://wsN-msg.chat.zalo.me`).
     ///
     /// [O] The server hands back full `wss://` URLs in the login config; the client never
@@ -170,6 +176,18 @@ fn default_label() -> String {
         .into()
 }
 
+fn default_zwid() -> String {
+    crate::endpoints::service("zwid")
+        .unwrap_or(crate::endpoints::ZWID)
+        .into()
+}
+
+fn default_sync_action() -> String {
+    crate::endpoints::service("sync_action")
+        .unwrap_or(crate::endpoints::SYNC_ACTION)
+        .into()
+}
+
 /// [O] `re-notes/02_chat_data.md`: `zpw_ws` = `wss://ws{1..8}-msg.chat.zalo.me`.
 fn default_ws() -> Vec<String> {
     (1..=8)
@@ -198,6 +216,8 @@ impl Default for Domains {
             voice_call: default_voice_call(),
             sticker: default_sticker(),
             label: default_label(),
+            zwid: default_zwid(),
+            sync_action: default_sync_action(),
             ws: default_ws(),
             service_map_candidates: std::collections::BTreeMap::new(),
             saved_candidates: std::collections::BTreeMap::new(),
@@ -296,15 +316,21 @@ impl Domains {
             ("voice_call", &mut self.voice_call),
             ("sticker", &mut self.sticker),
             ("label", &mut self.label),
+            ("zwid", &mut self.zwid),
         ] {
             if let Some(v) = service(key) {
                 let prev = slot.trim_end_matches('/').to_string();
-                let allow_saved = !prev.is_empty() && (key != "label" || is_valid_label_host(&prev));
+                let allow_saved = !prev.is_empty()
+                    && (key != "label" || is_valid_label_host(&prev))
+                    && (key != "zwid" || crate::endpoints::is_trusted_zalo_cookie_host(&prev));
                 if allow_saved {
                     self.saved_candidates.insert(key.into(), prev);
                 }
                 *slot = v.into();
             }
+        }
+        if !crate::endpoints::is_trusted_zalo_cookie_host(&self.sync_action) {
+            self.sync_action = default_sync_action();
         }
     }
 
@@ -322,10 +348,14 @@ impl Domains {
             ("voice_call", &mut self.voice_call),
             ("sticker", &mut self.sticker),
             ("label", &mut self.label),
+            ("zwid", &mut self.zwid),
+            ("sync_action", &mut self.sync_action),
         ] {
             let mut urls = map.get(key).map(all_urls).unwrap_or_default();
             if key == "label" {
                 urls.retain(|u| is_valid_label_host(u));
+            } else if matches!(key, "zwid" | "sync_action") {
+                urls.retain(|u| crate::endpoints::is_trusted_zalo_cookie_host(u));
             }
             if !urls.is_empty() {
                 self.service_map_candidates.insert(key.into(), urls.clone());
@@ -334,7 +364,12 @@ impl Domains {
                 continue;
             };
             let verified = crate::endpoints::service(key).is_some();
-            if !verified || slot.is_empty() || (key == "label" && !is_valid_label_host(slot)) {
+            if !verified
+                || slot.is_empty()
+                || key == "sync_action"
+                || (key == "label" && !is_valid_label_host(slot))
+                || (key == "zwid" && !crate::endpoints::is_trusted_zalo_cookie_host(slot))
+            {
                 *slot = v;
             }
         }
@@ -364,6 +399,8 @@ impl Domains {
             "voice_call" => &self.voice_call,
             "sticker" => &self.sticker,
             "label" => &self.label,
+            "zwid" => &self.zwid,
+            "sync_action" => &self.sync_action,
             "auth" => &self.auth,
             "wpa_chat" => &self.wpa_chat,
             _ => "",
@@ -414,6 +451,18 @@ impl Domains {
         if canonical == "group_poll" {
             push_unique_host(&mut list, &self.group);
         }
+        if canonical == "auth" {
+            push_unique_host(&mut list, crate::endpoints::AUTH);
+            push_unique_host(&mut list, &self.wpa_chat);
+            push_unique_host(&mut list, crate::endpoints::WPA_CHAT);
+        }
+        if canonical == "zwid" {
+            push_unique_host(&mut list, &self.profile);
+            list.retain(|u| crate::endpoints::is_trusted_zalo_cookie_host(u));
+        }
+        if canonical == "sync_action" {
+            list.retain(|u| crate::endpoints::is_trusted_zalo_cookie_host(u));
+        }
         if canonical == "wpa_chat" {
             push_unique_host(&mut list, crate::endpoints::WPA_CHAT);
         }
@@ -434,6 +483,11 @@ impl Domains {
         };
         let trimmed = host.trim().trim_end_matches('/');
         if canonical == "label" && !is_valid_label_host(trimmed) {
+            return;
+        }
+        if matches!(canonical, "zwid" | "sync_action")
+            && !crate::endpoints::is_trusted_zalo_cookie_host(trimmed)
+        {
             return;
         }
         if !trimmed.is_empty() {
@@ -590,6 +644,7 @@ pub struct SavedSession {
 #[derive(Clone)]
 pub struct Session {
     pub http: Client,
+    download_http: Client,
     pub jar: Arc<Jar>,
     pub domains: Domains,
     pub imei: String,
@@ -660,12 +715,21 @@ pub fn redact_proxy_url(raw: &str) -> String {
 }
 
 fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> {
+    build_http_client_with_redirect(jar, proxy_url, reqwest::redirect::Policy::default())
+}
+
+fn build_http_client_with_redirect(
+    jar: &Arc<Jar>,
+    proxy_url: Option<&str>,
+    redirect: reqwest::redirect::Policy,
+) -> Result<Client> {
     let mut default_headers = HeaderMap::new();
     default_headers.insert(REFERER, HeaderValue::from_static("https://chat.zalo.me/"));
     default_headers.insert(ORIGIN, HeaderValue::from_static("https://chat.zalo.me"));
     let mut builder = Client::builder()
         .cookie_provider(Arc::clone(jar))
         .default_headers(default_headers)
+        .redirect(redirect)
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(35))
         .user_agent(
@@ -786,8 +850,14 @@ impl Session {
             .ok()
             .and_then(|v| normalize_proxy_url(&v).ok().flatten());
         let http = build_http_client(&jar, env_proxy.as_deref())?;
+        let download_http = build_http_client_with_redirect(
+            &jar,
+            env_proxy.as_deref(),
+            crate::endpoints::trusted_zalo_redirect_policy(),
+        )?;
         Ok(Self {
             http,
+            download_http,
             jar,
             domains: Domains::default(),
             imei: random_imei(),
@@ -812,6 +882,11 @@ impl Session {
             None => None,
         };
         self.http = build_http_client(&self.jar, norm.as_deref())?;
+        self.download_http = build_http_client_with_redirect(
+            &self.jar,
+            norm.as_deref(),
+            crate::endpoints::trusted_zalo_redirect_policy(),
+        )?;
         self.proxy_url = norm.clone();
         if let Some(sek) = self.effective_zpw_sek() {
             self.set_zpw_sek(sek);
@@ -941,6 +1016,14 @@ impl Session {
             if let Ok(url) = reqwest::Url::parse(&self.domains.label) {
                 let cookie = format!("zpw_sek={v}; Path=/; Secure");
                 self.jar.add_cookie_str(&cookie, &url);
+            }
+        }
+        for host in [&self.domains.zwid, &self.domains.sync_action] {
+            if crate::endpoints::is_trusted_zalo_cookie_host(host) {
+                if let Ok(url) = reqwest::Url::parse(host) {
+                    let cookie = format!("zpw_sek={v}; Path=/; Secure");
+                    self.jar.add_cookie_str(&cookie, &url);
+                }
             }
         }
         for (_, host) in crate::endpoints::SERVICE_MAP_V3 {
@@ -1099,6 +1182,13 @@ impl Session {
         if let Ok(c) = build_http_client(&self.jar, self.proxy_url.as_deref()) {
             self.http = c;
         }
+        if let Ok(c) = build_http_client_with_redirect(
+            &self.jar,
+            self.proxy_url.as_deref(),
+            crate::endpoints::trusted_zalo_redirect_policy(),
+        ) {
+            self.download_http = c;
+        }
     }
 
     /// Save the authenticated session to disk so subsequent runs can restore it without re-authenticating.
@@ -1118,8 +1208,9 @@ impl Session {
             expired_at: self.expired_at,
             proxy_url: self.proxy_url.clone(),
         };
-        let text = serde_json::to_string_pretty(&saved)?;
-        crate::data_dir::write_private_atomic(std::path::Path::new(path), text.as_bytes())?;
+        let plain = zeroize::Zeroizing::new(serde_json::to_vec(&saved)?);
+        let sealed = crate::session_vault::seal_session_json(&plain)?;
+        crate::data_dir::write_private_atomic(std::path::Path::new(path), &sealed)?;
         Ok(())
     }
 
@@ -1145,9 +1236,15 @@ impl Session {
     /// Load a previously saved session from disk and restore cookies, keys, and endpoints.
     pub fn load_from_file(&mut self, path: &str) -> Result<()> {
         use base64::Engine;
-        let text = std::fs::read_to_string(path)?;
-        let saved: SavedSession = serde_json::from_str(&text)?;
-
+        let raw = std::fs::read_to_string(path)?;
+        let opened = crate::session_vault::open_session_json(&raw)?;
+        let saved: SavedSession = serde_json::from_str(opened.plaintext.as_str())?;
+        if opened.was_legacy_plaintext {
+            if let Ok(sealed) = crate::session_vault::seal_session_json(opened.plaintext.as_bytes())
+            {
+                let _ = crate::data_dir::write_private_atomic(std::path::Path::new(path), &sealed);
+            }
+        }
         if self.proxy_url.is_none() {
             if let Some(ref p) = saved.proxy_url {
                 let _ = self.set_proxy(Some(p));
@@ -1387,6 +1484,33 @@ impl Session {
         }
         Err(last_err
             .unwrap_or_else(|| anyhow::anyhow!("no host candidates for endpoint {endpoint}")))
+    }
+
+    /// Ordered candidate hosts for `endpoint` with failover.
+    pub fn candidates(&self, endpoint: &str) -> Vec<String> {
+        self.domains.candidates(endpoint)
+    }
+
+    /// Shared HTTP client configured with [`crate::endpoints::trusted_zalo_redirect_policy`]
+    /// so 30x redirects cannot leak `zpw_sek` / `zpw_uin` cookies to non-Zalo hosts.
+    pub fn trusted_download_client(&self) -> &Client {
+        &self.download_http
+    }
+
+    /// Build a `GET` request for a trusted Zalo download URL (`msgUrl`, `BackupReady.url`, etc.)
+    /// using the redirect-safe download client and an explicit request `timeout`.
+    ///
+    /// Rejects any URL that fails [`crate::endpoints::is_trusted_zalo_download_url`] before
+    /// attaching session cookies.
+    pub fn build_trusted_download_request(
+        &self,
+        url: &str,
+        timeout: std::time::Duration,
+    ) -> Result<reqwest::RequestBuilder> {
+        if !crate::endpoints::is_trusted_zalo_download_url(url) {
+            bail!("untrusted download URL rejected by Zalo host allowlist");
+        }
+        Ok(self.download_http.get(url).timeout(timeout))
     }
 
     /// Perform a `GET` request against `endpoint` with multi-candidate host failover (#27).
@@ -1661,6 +1785,61 @@ impl Session {
                 v
             }
         }
+    }
+
+    /// Bail if the session has not completed login yet.
+    pub fn ensure_logged_in(&self) -> Result<()> {
+        if self.login.is_none() {
+            bail!("chưa đăng nhập");
+        }
+        Ok(())
+    }
+
+    /// Convert a non-zero `error_code` payload into [`SessionError`].
+    pub fn check_api_error(resp: Value) -> Result<Value> {
+        if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = resp
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                return Err(SessionError::new(code, msg).into());
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Decrypt an encrypted response envelope using the current session key.
+    pub async fn decrypt_session(&self, resp: Value) -> Value {
+        self.maybe_decrypt(resp, self.session_key_bytes()).await
+    }
+
+    /// Encode `body` with the session cipher, `POST` form `params=...` to `url`, and decrypt.
+    pub async fn post_encoded(&self, url: &str, body: &Value) -> Result<Value> {
+        self.ensure_logged_in()?;
+        let params = self.encoded_params(body)?;
+        let resp = self.post_form(url, format!("params={params}")).await?;
+        Ok(self.decrypt_session(resp).await)
+    }
+
+    /// Same as [`Self::post_encoded`] and fails on any non-zero `error_code`.
+    pub async fn post_encoded_checked(&self, url: &str, body: &Value) -> Result<Value> {
+        Self::check_api_error(self.post_encoded(url, body).await?)
+    }
+
+    /// Encode `body`, append `common_params()` + `params=...` to `base_url`, `GET`, and decrypt.
+    pub async fn get_encoded(&self, base_url: &str, body: &Value) -> Result<Value> {
+        self.ensure_logged_in()?;
+        let params = self.encoded_params(body)?;
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}{}&params={params}", self.common_params());
+        let resp = self.get(&url).await?;
+        Ok(self.decrypt_session(resp).await)
+    }
+
+    /// Same as [`Self::get_encoded`] and fails on any non-zero `error_code`.
+    pub async fn get_encoded_checked(&self, base_url: &str, body: &Value) -> Result<Value> {
+        Self::check_api_error(self.get_encoded(base_url, body).await?)
     }
 }
 
